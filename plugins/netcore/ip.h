@@ -31,6 +31,8 @@ void ip_ask(const u8 saved[4]);
 void ip_tick(void);  // sends what is due: DHCP questions, renewals
 void ip_link_local(u8 address[4]);  // this console's 169.254.x.y
 
+typedef void (*UDP_HEARD)(const NET_PEER *from, const void *data, u32 length);
+void udp_listen(u16 port, UDP_HEARD heard);  // ip_input hands this port's datagrams to heard
 void udp_claim(u16 port);
 // The length of the data of a datagram for the claimed port, or -1.
 int udp_claimed(const u8 *frame, u32 length);

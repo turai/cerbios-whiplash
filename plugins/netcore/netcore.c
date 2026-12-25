@@ -49,6 +49,8 @@ static const NETCORE table = {
     .nic = &nic_stats,
     .vnic = &vnic,
     .share = nic_share,
+    .listen = nic_listen,
+    .udp_send_from = nic_udp_send_from,
 };
 
 // KeConnectInterrupt hook. Titles' network stacks (the XDK's XNet, linked into

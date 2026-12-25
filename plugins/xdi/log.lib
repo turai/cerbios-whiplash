@@ -1,0 +1,3 @@
+# the overlay's log, as E:\Cerbios\xdi.log
+-DLOG_NAME="xdi"
+../overlay/log.c

@@ -45,6 +45,19 @@ static u8 *xid(void) { return last + 46; }
 static int answers(const u8 *ip) { u32 n = sent; ip_input(f, arp(1, router_mac, IP(10, 0, 0, 1), ip)); return sent == n + 1 && last[21] == 2 && !memcmp(last + 28, ip, 4); }
 static const u8 other[4] = { 7, 7, 7, 7 };
 
+static u32 heard, heard_length;
+static NET_PEER heard_from;
+static void on_heard(const NET_PEER *from, const void *data, u32 length) { heard = *(const u8 *)data; heard_length = length; heard_from = *from; }
+// A datagram of n bytes (the first one 'x') to a port.
+static u32 datagram(u32 port, u32 n)
+{
+    memset(f, 0, sizeof f);
+    memset(f, 0xFF, 6); memcpy(f + 6, router_mac, 6);
+    f[12] = 8; f[14] = 0x45; f[17] = (u8)(28 + n); f[23] = 17; memcpy(f + 26, (u8[]){ 10, 0, 0, 1 }, 4); memset(f + 30, 0xFF, 4);
+    f[34] = 1; f[35] = 2; f[36] = (u8)(port >> 8); f[37] = (u8)port; f[39] = (u8)(8 + n); f[42] = 'x';
+    return 60;
+}
+
 int main(void)
 {
     ip_start(mac, 5);
@@ -123,6 +136,14 @@ int main(void)
         free(exact);
         if (i % 16 == 0) clock_ms += 500, ip_tick();
     }
+    // The listener gets its port's datagrams, broadcasts too, and nobody else's.
+    udp_listen(28843, on_heard);
+    CHECK(ip_input(f, datagram(28843, 5)) == 1 && heard == 'x' && heard_length == 5);
+    CHECK(heard_from.port == 0x102 && heard_from.ip[0] == 10 && !memcmp(heard_from.mac, router_mac, 6));
+    heard = 0;
+    CHECK(ip_input(f, datagram(28844, 5)) == 0 && !heard);
+    udp_listen(0, NULL);
+    CHECK(ip_input(f, datagram(28843, 5)) == 0 && !heard);
     printf(failures ? "%d failed\n" : "all good\n", failures);
     return failures != 0;
 }

@@ -23,7 +23,7 @@ typedef unsigned long long u64;
 #endif
 
 #define NETCORE_DEVICE "\\Device\\NetCore"
-#define NETCORE_VERSION 3   // 3: share. Fields are only ever added at the end of the table
+#define NETCORE_VERSION 4   // 3: share, 4: listen and udp_send_from. Fields are only ever added at the end of the table
 #define NETCORE_OLDEST 2    // the oldest netcore.dll a plugin still works with: check version before a later field
 
 #ifndef XNET_ETHERNET_LINK_ACTIVE
@@ -103,6 +103,13 @@ typedef struct NETCORE {
      * this it starts on the real NIC, which init then takes from it for good.
      * PASSIVE, before the title's first instruction. */
     void (*share)(void);
+    /* Version 4. A second UDP port, next to the claimed one, for a few small
+     * datagrams (one listener: xdi). heard is called with interrupts off, from a
+     * DPC or whichever thread looks through the ring: copy what is needed and
+     * return. Without a title on the network nobody looks: ip_service does.
+     * from->mac is filled in, so an answer needs no resolve. NULL: no more. */
+    void (*listen)(u16 port, UDP_HEARD heard);
+    int (*udp_send_from)(u16 port, const NET_PEER *to, const void *data, u32 length);  // udp_send, from this port
 } NETCORE;
 
 /* The running netcore, or NULL (not loaded, or older). PASSIVE level. */

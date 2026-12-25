@@ -28,7 +28,8 @@ IP_CONFIG ip_config;
 
 static u8 my_mac[6];
 static u8 frame_out[1514];
-static u16 claimed_port, packet_id;
+static u16 claimed_port, listen_port, packet_id;
+static UDP_HEARD listener;
 
 // CONFIRMING: asking to keep a known address (last boot's, or a lease half
 // over). LOOKING: asking for any. TAKING: asking for the one just offered.
@@ -134,6 +135,12 @@ int udp_put(const NET_PEER *to, u16 from_port, const void *data, u32 length)
 }
 
 void udp_claim(u16 port) { claimed_port = port; }
+
+void udp_listen(u16 port, UDP_HEARD heard)
+{
+    listen_port = port;
+    listener = heard;
+}
 
 // The length of a whole UDP datagram's data, or -1: IP options and fragments
 // are not for us.
@@ -363,6 +370,12 @@ int ip_input(const u8 *f, u32 length)
         return 0;
     }
     int data = udp_length(f, length);
+    if (data >= 0 && listener && get16(f + 36) == listen_port) {
+        NET_PEER from;
+        udp_from(f, &from);
+        listener(&from, f + UDP_HEADERS, (u32)data);
+        return 1;
+    }
     if (data < 0 || get16(f + 34) != DHCP_SERVER || get16(f + 36) != DHCP_CLIENT) return 0;
     return dhcp_input(f + UDP_HEADERS, (u32)data);
 }

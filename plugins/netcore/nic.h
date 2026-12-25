@@ -12,6 +12,8 @@ int nic_send(const void *frame, u32 length);
 int nic_udp_send(const NET_PEER *to, const void *data, u32 length);
 int nic_udp_recv(NET_PEER *from, void *data, u32 capacity);
 void nic_claim_udp(u16 port);
+void nic_listen(u16 port, UDP_HEARD heard);
+int nic_udp_send_from(u16 port, const NET_PEER *to, const void *data, u32 length);
 void nic_drain(void);  // looks through the ring: ARP, DHCP, the title's frames
 
 int address_up(void);

@@ -478,13 +478,22 @@ void nic_claim_udp(u16 port)
     udp_claim(port);
 }
 
-int nic_udp_send(const NET_PEER *to, const void *data, u32 length)
+void nic_listen(u16 port, UDP_HEARD heard)
 {
     u32 flags = interrupts_off();
-    int result = udp_put(to, udp_port, data, length);
+    udp_listen(port, heard);
+    interrupts_restore(flags);
+}
+
+int nic_udp_send_from(u16 port, const NET_PEER *to, const void *data, u32 length)
+{
+    u32 flags = interrupts_off();
+    int result = udp_put(to, port, data, length);
     interrupts_restore(flags);
     return result;
 }
+
+int nic_udp_send(const NET_PEER *to, const void *data, u32 length) { return nic_udp_send_from(udp_port, to, data, length); }
 
 // Takes in received frames that are not claimed: ip.c's (ARP, DHCP) and the
 // title's. Stops at a claimed frame while its claimant is reading, which the
