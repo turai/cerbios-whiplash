@@ -11,6 +11,10 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 - **Want to know what it does?** See the [plugins](#plugins).
 - **Want to work on it?** See [Building](#building) and
   [Contributing](#contributing).
+- **Have an idea?** New plugins and improvements to the existing ones are
+  welcome: [open an issue](https://github.com/turai/cerbios-whiplash/issues/new/choose).
+- **A game doesn't work as it should?** See
+  [Reporting a broken game](#reporting-a-broken-game).
 
 **Supported Cerbios: 3.1.0 Beta** (built from the Hybrid image).
 
@@ -26,7 +30,7 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
   Changing a plugin means copying a file, not reflashing.
 - **Plugins** (`plugins/`): see [below](#plugins).
 - **Apps** (`apps/`): netiso's companions (xvblade, netbrowse, the UIX Lite
-  Launcher patch) and netstats' listener.
+  Launcher patch), netstats' listener and XDI's viewer.
 - **Packer** (`packer/`): unpacks and repacks retail and Cerbios BIOS images,
   with its own LZX encoder. `cerbios-pack` adds the loader.
 
@@ -34,10 +38,11 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 
 | Plugin | What it does |
 |---|---|
-| [`netiso`](#netiso) | Plays games from a NAS over the network |
-| [`usbpad`](#usbpad) | Xbox 360, Xbox One / Series and PlayStation pads |
-| [`voicepad`](#voicepad) | Voice chat through those pads (in testing) |
-| [`padmacro`](#padmacro) | Autofire and button macros on any pad (in testing) |
+| [`netiso`](#netiso) | Mounts disc images over the network |
+| [`overlay`](#overlay) | A menu in the dashboard's look, over any game |
+| [`usbpad`](#usbpad) | Xbox 360, Xbox One / Series and PlayStation controllers |
+| [`voicepad`](#voicepad) | Voice chat through those controllers (in testing) |
+| [`padmacro`](#padmacro) | Autofire and button macros on any controller (in testing) |
 | [`perf`](#perf) | CPU, GPU, FPS and network speed on screen |
 | [`titleoverlay`](#titleoverlay) | Replaces a game's files without touching the image |
 | [`titlepatch`](#titlepatch) | Byte patches per game |
@@ -45,6 +50,7 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 | [`fanquiet`](#fanquiet) | Stops the fan boost when overclocked |
 | [`crashlog`](#crashlog) | Saves a log when the console crashes |
 | [`netstats`](#netstats) | Sends temperatures and other figures to a PC |
+| [`xdi`](#xdi) | Shows the console's picture on a PC, for testing without a display (in testing) |
 | [`netcore`](#netcore) | The network layer the network plugins need |
 | [`ledtest`](plugins/ledtest) | Minimal sample plugin |
 
@@ -71,8 +77,8 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 
 ### netiso
 
-[`netiso`](plugins/netiso) plays redump images from a NAS over UDP (port
-28842), mounted as the DVD drive through Cerbios' vdisk. Needs `netcore`.
+[`netiso`](plugins/netiso) mounts disc images over the network, the same way
+Cerbios' virtual disc mounts them from the hard drive. Needs `netcore`.
 
 It finds the server by itself on the same network. If it can't, name one with
 `NETISO_SERVER = a.b.c.d`.
@@ -83,6 +89,10 @@ box on the same network as the Xbox.
 - Start it with `xvblade -d <ISO folder>`. It needs no root.
 - Let UDP port 28842 in through the firewall.
 - Packaged for Debian, Arch and NixOS.
+- It comes with `xvbx`, a **FAST** XISO/CCI packer: it turns a Redump image into a
+  much smaller XISO or CCI, and extracts and builds images. Need for Speed
+  Underground 2 (7.8 GB) takes under 2 seconds on a fast PC
+  ([details](apps/xvblade/README.md#making-extracting-and-rebuilding-images)).
 - **TODO:** Windows and macOS. They build, but are not tested with a console
   yet.
 
@@ -96,49 +106,77 @@ box on the same network as the Xbox.
   dashboard or a running game. X pins a game to the top, the last three started
   come next, left/right jump by first letter.
 
+### overlay
+
+[`overlay`](plugins/overlay) is a menu in the stock dashboard's look that opens
+over a running game. Needs `usbpad`, and the stock 5960 dashboard's files on C:.
+
+- **To open it,** press Guide, or hold Back + White for a second. B closes it.
+- For the 3D menu, add `gpu.dll` and set `OVERLAY_GPU = True`.
+
+> **How the menu looks depends on how much memory the game leaves free.** The
+> less there is, the less the menu uses: it has fewer animations and looks worse.
+> **This is intentional,** so that it still opens in games that use nearly
+> everything.
+
+It chooses each time it opens, so the same game can show different versions, for
+example one in its intro and another while you play.
+
+| Free memory | The menu |
+|---|---|
+| Plenty (128 MB consoles) | 3D and animated, with the smoothest edges |
+| About 4 MB or more (9 MB in 720p) | 3D and animated, with rougher edges |
+| Less | Still pictures of the 3D menu. You can see it being painted |
+| Almost none | "Not enough memory". B goes back to the game |
+
+The still pictures are made on the dashboard the first time, in about a minute.
+Until then the menu is plainer when memory is short.
+
 ### usbpad
 
-[`usbpad`](plugins/usbpad) makes other USB gamepads work on the original Xbox,
-through a USB-to-Xbox port adapter.
+[`usbpad`](plugins/usbpad) makes modern USB controllers work on the original
+Xbox, through a USB-to-Xbox port adapter.
 
-**Supported pads:**
+**Supported controllers:**
 
-- wired Xbox 360 pads
-- Xbox One and Series pads
+- wired Xbox 360 controllers
+- Xbox One and Series controllers
 - DualSense and DualShock 4
-- pads that pose as one of these: the Retro Fighters Hunter 360's ShanWan
-  dongle comes up as a DualShock 4
+- controllers that pose as one of these: the Retro Fighters Hunter 360's
+  ShanWan dongle comes up as a DualShock 4
 
 **Good to know:**
 
 - Games see an original Xbox controller. LB/L1 is White and RB/R1 is Black.
-- Original pads keep working.
-- PrometheOS does not use these pads: usbpad only runs under Cerbios.
-- **Known bug:** once, with the wired 360 pad, the fan stopped at boot (the SMC
-  reported 0%). The cause is unknown and it was not seen again.
+- Original controllers keep working.
+- PrometheOS does not use these controllers: usbpad only runs under Cerbios.
+- **Known bug:** once, with the wired 360 controller, the fan stopped at boot
+  (the SMC reported 0%). The cause is unknown. It has not been seen since.
 
 <details>
 <summary>What was tested</summary>
 
 - Tested on hardware in UIX and Halo 2, with rumble: Duke, S, the OG Hunter, a
-  wired 360 pad, the Hunter 360 dongle, a DualSense and an Xbox Series pad.
-- The Series pad turns itself off when USB goes quiet. usbpad keeps the bus
-  running over a title switch, and at a cold boot wakes the pad with a USB
-  suspend and resume.
+  wired 360 controller, the Hunter 360 dongle, a DualSense and an Xbox Series
+  controller.
+- 21 games were played on a 64 MB console with a DualSense over Bluetooth.
+- The Series controller turns itself off when USB goes quiet. usbpad keeps the
+  bus running over a title switch, and at a cold boot wakes the controller with
+  a USB suspend and resume.
 
 </details>
 
-**Bluetooth pads (testing, not yet stable)** need a Pico W Modxo built from
+**Bluetooth controllers (testing, not yet stable)** need a Pico W Modxo built from
 [`modxo/`](modxo). They come in as players too.
 
-| Pad | Works on hardware | A report about every |
+| Controller | Works on hardware | A report about every |
 |---|---|---|
 | DualSense | pairing, reconnect, rumble, turning it off, IGR | 1.3 ms, also while a game streams over Wi-Fi |
 | Xbox Series (Bluetooth LE) | pairing, reconnect, rumble, IGR | 15 ms |
 
-**Settings for every pad:**
+**Settings for every controller:**
 
-- `USBPAD_POLL1MS = True`: games read the pads every 1 ms instead of 4.
+- `USBPAD_POLL1MS = True`: games read the controllers every 1 ms instead of 4.
 - `USBPAD_LOG = True`: a status line every 10 s in `usbpad.log`.
 - `USBPAD_DEADZONE` (percent): the stick dead zone.
 - `USBPAD_ANTIDEADZONE` (percent): skips the game's own dead zone, so the
@@ -146,11 +184,11 @@ through a USB-to-Xbox port adapter.
 
 **The overlay's CONTROLLERS tab** (with the overlay plugin), while a game runs:
 
-- shows each port's pad, with the battery of a DualSense or Series pad over
-  Bluetooth
+- shows each port's controller, with the battery of a DualSense or Series
+  controller over Bluetooth
 - opens Bluetooth pairing; hold Black for 2 seconds on that row to forget every
-  paired pad and pair again, or on the Port row to forget only that pad (needs
-  the Pico W's Modxo updated too)
+  paired controller and pair again, or on the Port row to forget only that one
+  (needs the Pico W's Modxo updated too)
 - changes each port's dead zones and `voicepad` volumes
 - sets a DualSense's light bar color: 16 steps around the rainbow, or the
   player's own (`USBPAD_LIGHT`, 1 to 16 or 0). Over Bluetooth this needs the
@@ -160,15 +198,16 @@ The tab saves its settings per port in `plugins.ini`, as `USBPAD_DEADZONE1` to
 `4` and so on. Keys without a number set every port that has none of its own.
 
 > **These settings belong to the port, not to the controller.** If players have
-> their own settings, connect the Bluetooth pads in the same order every time.
+> their own settings, connect the Bluetooth controllers in the same order every
+> time.
 
 <details>
-<summary>How pads get their ports</summary>
+<summary>How controllers get their ports</summary>
 
-- Wired pads always have the port they are plugged into.
-- Bluetooth pads get ports in the order they connect: the first is port 1, the
-  next port 2. If something is plugged in there, it is the next free one.
-- usbpad cannot tell which pad is whose.
+- Wired controllers always have the port they are plugged into.
+- Bluetooth controllers get ports in the order they connect: the first is port
+  1, the next port 2. If something is plugged in there, it is the next free one.
+- usbpad cannot tell which controller is whose.
 
 </details>
 
@@ -187,12 +226,13 @@ The tab saves its settings per port in `plugins.ini`, as `USBPAD_DEADZONE1` to
 ### padmacro
 
 [`padmacro`](plugins/padmacro) (**in testing**; autofire works in Halo 2) adds
-autofire and macros to any pad. Needs `usbpad`, and the overlay to turn it on.
+autofire and macros to any controller. Needs `usbpad`, and the overlay to turn it
+on.
 
 1. In the game, open the overlay's CONTROLLERS tab and pick a **Macro
    profile**, A to D, for your port. It is Off by default.
-2. Close the menu. Hold **Back** and press a button: the pad shakes once and
-   that button now has autofire. Do it again to turn it off (two shakes).
+2. Close the menu. Hold **Back** and press a button: the controller shakes
+   once and that button now has autofire. Do it again to turn it off (two shakes).
 
 - A, B, X, Y, Black, White and the triggers can have autofire. White cannot
   while the modifier is Back: Back + White opens the overlay.
@@ -208,7 +248,7 @@ autofire and macros to any pad. Needs `usbpad`, and the overlay to turn it on.
 **To record a macro**, in the CONTROLLERS tab:
 
 1. On **Record macro**, choose its button with left / right and press A. The menu
-   closes and the pad shakes once.
+   closes and the controller shakes once.
 2. Play it. Recording starts at your first press.
 3. Press the modifier to stop. Two shakes: saved. Three: nothing was saved.
 
@@ -237,37 +277,44 @@ MACRO_UP = LX=100 +RT 1000 LX=0
 ### voicepad
 
 [`voicepad`](plugins/voicepad) (**in testing**, off by default) gives voice chat
-through usbpad's pads. Needs `usbpad`.
+through usbpad's controllers. Needs `usbpad`.
 
 Games see an Xbox Communicator in the controller's top slot whenever a headset
 is plugged into one of these:
 
 - a DualSense, on USB or over Bluetooth (Pico W Modxo)
-- a wired Xbox One / Series pad
-- a wired 360 pad (**untested**; its output is 8 kHz)
+- a wired Xbox One / Series controller (no sound over Bluetooth)
+- a wired 360 controller (**untested**; its output is 8 kHz)
 
 The DualSense's mute button mutes it and lights its mute LED.
 
 **Settings:**
 
 - `VOICEPAD = True`: turns it on.
-- `VOICEPAD_PADMIC = True`: uses the pad's own microphone and speaker when
-  nothing is in the jack.
+- `VOICEPAD_PADMIC = True`: uses the DualSense's own microphone and speaker
+  when nothing is in the jack.
 - `VOICEPAD_MICGAIN` and `VOICEPAD_VOLUME`: in percent.
 - `VOICEPAD_TEST = tone`: the game hears a 440 Hz tone.
-- `VOICEPAD_TEST = echo`: each pad plays its microphone back.
+- `VOICEPAD_TEST = echo`: each controller plays its microphone back.
 - `VOICEPAD_LOG = True`: sound counts every 10 s in `voicepad.log`.
 
 **Tested** in Rainbow Six 3 with a DualSense (USB and Bluetooth) and a Series
-pad (USB). A chat with another player is not tested yet.
+controller (USB). A chat with another player is not tested yet.
 
 <details>
-<summary>Sound over Bluetooth, building and the log</summary>
+<summary>Sound formats, building and the log</summary>
 
-- Over Bluetooth the pad's sound is Opus, coded on the Xbox. It takes about
-  5-10% of the CPU while sound plays.
-- The code is libopus's CELT, a git submodule: run `git submodule update --init`
-  before building.
+| Controller | Connection | Sound format |
+|---|---|---|
+| DualSense | USB | uncompressed (PCM), 48 kHz |
+| DualSense | Bluetooth | Opus (CELT), 48 kHz |
+| Xbox One / Series | USB | uncompressed (PCM), 24 kHz microphone, 48 kHz output |
+| Xbox One / Series | Bluetooth | no sound |
+| Xbox 360 | USB | G.726, 16 kHz microphone, 8 kHz output |
+
+- The Xbox does the Opus coding itself: about 5-10% of the CPU while sound plays.
+- The Opus code is libopus's CELT, a git submodule: run
+  `git submodule update --init` before building.
 - The log is `E:\Cerbios\voicepad.log`.
 
 </details>
@@ -369,8 +416,11 @@ maps\a_very_long_map_name.map = maps\long1.map
 `E:\Cerbios\titlepatches.txt`, before the game's entry point. The files on disk
 stay as they are.
 
-`plugins/titlepatch/jmp2tp.py` turns a `.jmp` patch (720p and similar packs) into
-these lines. It takes the original bytes from the game's XBE, ISO or CCI.
+`plugins/titlepatch/jmp2tp.py` turns a `.jmp` patch into these lines. It takes the
+original bytes from the game's XBE, ISO or CCI.
+
+The `.jmp` patches (widescreen, 720p and more) come from
+[Jay's Xbox Patch Hub](https://jayxbox.com/Retail-Game-Modification/PatchHub.php).
 
 ### needforenhance2
 
@@ -445,8 +495,8 @@ Speed. These are only worth changing to track down a problem
 - `NFSU2_LEANPASSES = True`: leaves out drawing steps without a visible result (works
   only while `NFSU2_POSTFX` is off)
 - `NFSU2_FASTLIGHTS = True`: cheaper headlights that look the same
-- `NFSU2_FASTPAD = True`: pad input counts one frame earlier. This makes up for the
-  frame that `NFSU2_OVERLAP` adds
+- `NFSU2_FASTPAD = True`: controller input counts one frame earlier. This
+  makes up for the frame that `NFSU2_OVERLAP` adds
 - `NFSU2_MINSIZE = 30`: leaves out walls and plants that look smaller than this many
   pixels (`0`: draws them all)
 - `NFSU2_FARLOD = 80`: plants that look smaller than this are drawn in their simplest
@@ -471,6 +521,9 @@ Speed. These are only worth changing to track down a problem
 [`fanquiet`](plugins/fanquiet) stops the fan boost that Cerbios applies when
 overclocked. Set `OCFANBOOST = false`.
 
+> **Warning: only use this with proper cooling.** The single stock fan is not
+> enough for an overclocked console without the boost.
+
 ### crashlog
 
 [`crashlog`](plugins/crashlog) records a bugcheck: the code, parameters and
@@ -491,11 +544,39 @@ frame. Needs `netcore`.
   NIC and the game's own).
 - [`listen.py`](apps/netstats/listen.py) prints them on a PC.
 
+### xdi
+
+[`xdi`](plugins/xdi) (**in testing**) streams what the console shows and plays to
+a PC on the same network, without a capture card. Needs `netcore`, and
+`EnableScreenshots = True` in `cerbios.ini` (Cerbios' own frame hook).
+
+> **For testing a console without a display attached.** It is not meant for
+> playing games or capturing gameplay: the picture is small, compressed and late.
+
+**The viewer:** [`apps/xdi`](apps/xdi) (Rust; see its [README](apps/xdi/README.md)).
+Start `xdi` and it finds the console. It also takes screenshots and records
+videos (with ffmpeg).
+
+- The picture is 240 lines at 30 fps by default, 0.2 to 0.8 MB/s in the tests so
+  far. The sound is not compressed (0.2 MB/s).
+- Nothing is captured or sent while no viewer runs. One viewer at a time.
+- **Not visible:** the boot screen, crashes, the overlay menu while it pauses the
+  game, and programs that do not draw through Direct3D.
+
+Settings:
+
+- `XDI = False`: off.
+- `XDI_LINES`: height of the picture (120 to 480, default 240).
+- `XDI_FPS`: frames a second at most (5 to 60, default 30).
+- `XDI_GPU = False`: the CPU shrinks the picture instead of the GPU. Slower, and
+  the thing to try if a game freezes while it is watched.
+- The log is `E:\Cerbios\xdi.log`.
+
 ### netcore
 
 [`netcore`](plugins/netcore) is the shared network layer. It owns the NIC and the
 title's virtual NIC, and network plugins send and receive through it, so they can
-share the one NIC. `netiso` and `netstats` need it.
+share the one NIC. `netiso`, `netstats` and `xdi` need it.
 
 - The console gets its address by DHCP, or netcore takes the one the game got.
 - For a fixed address, set `NETCORE_IP`, `NETCORE_MASK` and `NETCORE_GATEWAY`.
@@ -535,7 +616,7 @@ make -C packer               # packer/packer
 module/build.sh              # module/build/module.sys
 plugins/build.sh             # plugins/build/*.dll
 packer/cross.sh out/packer   # the packer for every platform (needs zig)
-modxo/build.sh               # Pico W Modxo with Bluetooth pads (see modxo/README.md)
+modxo/build.sh               # Pico W Modxo with Bluetooth controllers (see modxo/README.md)
 ```
 
 **Make a plugin-enabled BIOS** (bring your own Cerbios image; none is included):
@@ -557,8 +638,26 @@ skips all plugins. See [docs/plugins.md](docs/plugins.md).
 - `plugins/netiso/test/host.c`: netiso's client and netcore's IP code on a PC,
   against a running xvblade.
 - `plugins/netcore/test/ip_test.c`: unit test of netcore's IP code.
+- `plugins/xdi/test/`: `encode_test.c` (the picture's compression, with lost
+  packets), `sound_test.c`, and `fake_console.c`, a console for the viewer.
 - `make -C packer test`: LZX round trip against stock kernels in `res/` (not
   included).
+
+## Reporting a broken game
+
+[Open an issue](https://github.com/turai/cerbios-whiplash/issues/new/choose) and
+pick **Broken game**. The form asks for:
+
+- which game it is (title and region)
+- how it is broken, and how it should work
+- whether it works without the plugins
+- the console's memory (64 or 128 MB) and the plugins you load
+- the logs from `E:\Cerbios\`, copied right after it happens
+- the Redump hash of your image, if you have it (welcome, not required)
+
+> **Only report games from a known good dump:** a Redump image, an XISO, or files
+> extracted from one of those. **No reports from the "you know which" HDD ready
+> archive.**
 
 ## Contributing
 
@@ -590,5 +689,5 @@ not go in.
   hooks
 - [docs/nic-trap.md](docs/nic-trap.md),
   [docs/xdk-nic-driver.md](docs/xdk-nic-driver.md): NIC notes
-- [modxo/README.md](modxo/README.md): Bluetooth pads through a Pico W Modxo
+- [modxo/README.md](modxo/README.md): Bluetooth controllers through a Pico W Modxo
   (testing): build, flash layout, pairing, debugging

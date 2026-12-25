@@ -61,6 +61,13 @@ in the 0x100000 slot either.
   one at a time, 4 ms apart: setup, microphone on/off, mute light, sound, rumble. The
   Xbox codes the frames (voicepad). RAM left after this: about 5 KB.
 
+## Where to put the Pico W
+
+It works with the console's metal IO shield in place, but put the end with the
+radio chip (the small metal can), not the micro-USB end, very close to the
+shield's holes. The antenna is at that end. Metal blocks Bluetooth, and the holes
+are where it gets out.
+
 ## Testing, in order
 
 1. **LPC path without the radio:** put `USBPAD_BTFAKE=True` in `E:\Cerbios\Plugins\plugins.ini`.

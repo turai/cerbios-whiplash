@@ -25,8 +25,26 @@ plugins you want to the Xbox. No Cerbios image is included here.
 
 ## 1. Patch your Cerbios
 
-Unzip the tools, put your Cerbios image in the same folder as `Cerbios.bin`,
-and open a terminal there.
+1. Unzip the tools.
+2. Put your Cerbios image in the unzipped folder, next to `packer`, and name it
+   `Cerbios.bin`.
+3. Open a terminal and **go into that folder with `cd`**. The commands below only
+   work from there. With the zip unpacked in Downloads, for example:
+
+   ```
+   cd ~/Downloads/cerbios-whiplash-linux-x64
+   ```
+
+   Use the name of your own folder. On Windows you can also open the folder,
+   right-click an empty spot and choose **Open in Terminal**.
+4. **Only on a Mac:** allow the downloaded programs to run (they are not signed
+   by Apple):
+
+   ```
+   xattr -d com.apple.quarantine packer xvblade xvbx
+   ```
+
+5. Run the commands for your system.
 
 Windows (PowerShell):
 
@@ -43,9 +61,6 @@ Linux and macOS:
 cp module.sys unpacked/
 ./packer cerbios-pack unpacked cerbios-whiplash.bin
 ```
-
-On a Mac, first allow the downloaded programs to run (they are not signed by
-Apple): `xattr -d com.apple.quarantine packer xvblade xvbx`
 
 The last command must end with `wrote cerbios-whiplash.bin`. If it prints an
 error instead, do not flash anything:
@@ -81,20 +96,38 @@ starting.
 | FPS, CPU and GPU figures | `perf.dll`, and the menu's two files (to switch the box in a game) |
 | Mods and patches for games | `titlepatch.dll`, `titleoverlay.dll` |
 | Need for Speed Underground 2 in 720p (128 MB consoles only, best overclocked) | `needforenhance2.dll` |
-| No fan boost when overclocked | `fanquiet.dll` |
+| No fan boost when overclocked (**proper cooling only**, see below) | `fanquiet.dll` |
 | Crash logs | `crashlog.dll` |
 | Temperatures and speeds sent to a PC | `netcore.dll`, `netstats.dll` |
+| The picture on a PC, for testing without a display (in testing) | `netcore.dll`, `xdi.dll`, and the viewer from `apps/xdi` |
 
 `ledtest.dll` and `overlaydemo.dll` are examples for developers.
 
-With the menu, also copy `overlay\pad.ovi` to `E:\Cerbios\overlay\`
-(the controller icon). The menu's FILES tab starts ISO, CCI and XBE files from
-the hard disk, and NETWORK the server's images: for game titles there, copy
-`overlay.dll` and `netiso.dll` from the same build. X in NETWORK pins a game to
-the top (`NETISO_PINS` in `plugins.ini`: title ids, or file names); both tabs
-keep the last three games started. In long lists left/right jump to the
-previous or next first letter, and holding up/down speeds up. With hundreds of
-images, update xvblade too: older versions lose part of the list.
+> **Warning: only use `fanquiet` with proper cooling.** The single stock fan is
+> not enough for an overclocked console without the boost.
+
+### The in-game menu
+
+Also copy `overlay\pad.ovi` to `E:\Cerbios\overlay\`. It is the controller icon.
+
+**Two tabs start games:**
+
+- **FILES:** ISO, CCI and XBE files from the hard disk.
+- **NETWORK:** the server's images. To see game titles there, copy `overlay.dll`
+  and `netiso.dll` from the same build.
+
+**In the lists:**
+
+- Left/right jumps to the previous or next first letter.
+- Holding up/down speeds up.
+- The last three games you started are kept in both tabs.
+- X in NETWORK pins a game to the top (`NETISO_PINS` in `plugins.ini`: title ids,
+  or file names).
+
+With hundreds of images, update xvblade too: older versions lose part of the
+list.
+
+### Settings and updates
 
 Settings go in `E:\Cerbios\Plugins\plugins.ini`, one `KEY = value` per line.
 Some plugins do nothing until they are turned on there (`fanquiet`:
@@ -106,8 +139,8 @@ When you update, replace all the plugins you use at once: the network ones and
 
 ### Bluetooth controllers
 
-Bluetooth needs a **Modxo built on a Raspberry Pi Pico W** and `usbpad.dll`. It is
-still being tested. DualSense and Xbox Series controllers work.
+Bluetooth needs a **Modxo built for the Raspberry Pi Pico W** and `usbpad.dll`. It
+is still being tested. DualSense and Xbox Series controllers work.
 
 `cerbios-whiplash-modxo-picow.zip` has the Modxo firmware for it. It is only for
 the Pico W with the official Pico pinout, not for the plain Pico or other boards.
@@ -120,11 +153,16 @@ there is overwritten, so move it first.
 2. Copy `modxo_official_picow.uf2` to that drive.
 3. If you later flash a `.uf2` made by the PrometheOS packer, copy
    `btpad_radio.uf2` the same way after it.
+4. When you install it, put the end with the radio chip (the small metal can),
+   not the micro-USB end, very close to the holes in the console's metal IO
+   shield. The antenna is at that end. It works with the shield in place, but
+   the metal blocks Bluetooth everywhere else.
 
 To pair, turn the Xbox on. For the next 60 seconds, until a controller connects,
 hold **Create + PS** on a DualSense, or the pair button on an Xbox Series
-controller, until its light flashes fast. After that, its PS or Xbox button
-connects it.
+controller, until its light flashes fast.
+
+After that, turn the controller on as normal and it should reconnect fast.
 
 ## 4. Games over the network (optional)
 
@@ -145,8 +183,8 @@ server's address) to `plugins.ini`.
 **TODO:** the Windows and macOS servers are new and have not been tested with
 a real Xbox yet. The Linux one has.
 
-`xvbx`, also in the zip, makes images smaller:
-`xvbx r game.iso game.cci`.
+`xvbx`, also in the zip, is a **fast** XISO and CCI packer. It makes images
+smaller: `./xvbx r game.iso game.cci` (`.\xvbx.exe` on Windows).
 
 ## If the Xbox does not start properly
 
@@ -157,3 +195,7 @@ a real Xbox yet. The Linux one has.
 - **The BIOS does not boot at all:** switch to your other bank and flash your
   original Cerbios again.
 - `E:\Cerbios\loader.log` says which plugins were loaded.
+
+**Still stuck?**
+[Open a new issue](https://github.com/turai/cerbios-whiplash/issues/new/choose)
+and attach the `.log` files from `E:\Cerbios\`.

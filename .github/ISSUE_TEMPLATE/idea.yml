@@ -1,0 +1,16 @@
+name: Idea
+description: A new plugin, or an improvement to an existing one
+title: "[Idea] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should it do?
+    validations:
+      required: true
+  - type: input
+    id: plugin
+    attributes:
+      label: Which plugin is it for?
+      description: Leave empty for a new one.

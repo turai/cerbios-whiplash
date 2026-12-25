@@ -1,0 +1,83 @@
+name: Broken game
+description: A game does not work as it should with the plugins
+title: "[Game] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only games from a **known good dump**: a Redump image, an XISO, or files extracted from one of those.
+        No reports from the "you know which" HDD ready archive.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Title and region.
+      placeholder: Unreal Championship 2 (USA, Europe)
+    validations:
+      required: true
+  - type: textarea
+    id: broken
+    attributes:
+      label: How is it broken?
+      description: What happens, where in the game, and whether it happens every time. Pictures and videos help.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: How should it work?
+    validations:
+      required: true
+  - type: dropdown
+    id: without
+    attributes:
+      label: Does it work without the plugins?
+      description: To try, rename the folder `E:\Cerbios\Plugins` and restart the console.
+      options:
+        - "Yes, it only breaks with them"
+        - "No, it is broken without them too"
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: memory
+    attributes:
+      label: Console memory
+      options:
+        - 64 MB (stock)
+        - 128 MB
+    validations:
+      required: true
+  - type: textarea
+    id: plugins
+    attributes:
+      label: Loaded plugins
+      description: The `.dll` files in `E:\Cerbios\Plugins\`, and which release they are from.
+      placeholder: "v0.4: netcore, netiso, overlay, usbpad"
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: What is the game played from?
+      options:
+        - Redump image
+        - XISO
+        - CCI made from one of those
+        - Files extracted from one of those
+        - Original disc
+    validations:
+      required: true
+  - type: input
+    id: hash
+    attributes:
+      label: Redump hash
+      description: MD5 or SHA-1 of the image, if you have it. Welcome, not required.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >-
+        Drag in the `.log` files from `E:\Cerbios\` as a zip. Copy them right after it happens.
+        They can contain your network's addresses and the names of your images.

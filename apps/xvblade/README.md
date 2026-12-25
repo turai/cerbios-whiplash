@@ -4,6 +4,9 @@ Read-only disk server that exports every `*.iso` (and
 `*.cci`) in a directory as its own device, for netiso on a Cerbios Xbox. Written from scratch
 (no vblade code); std-only Rust.
 
+It comes with **`xvbx`, a FAST XISO/CCI packer**: it extracts, builds and rebuilds
+images ([below](#making-extracting-and-rebuilding-images)).
+
 It speaks ATA over Ethernet (AoE v1) inside UDP datagrams (port 28842), so it
 needs no privileges. A netiso.dll from before 2026-12-22 speaks raw Ethernet
 and does not find it: update the plugins.
