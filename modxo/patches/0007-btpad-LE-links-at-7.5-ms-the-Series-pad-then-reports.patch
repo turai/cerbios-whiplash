@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:46:04 +0100
+Subject: [PATCH] btpad: LE links at 7.5 ms (the Series pad then reports every
+ ~15 ms, was ~29); log interval updates
+
+---
+ modxo_modules/btpad/bthost.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 602259a..17e83a6 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -784,9 +784,10 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+             gap_set_page_scan_activity(0x0080, 0x0040);
+             gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
+             page_scan_fast = true;
+-            /* LE links: initiate at full scan, 7.5-15 ms interval, no slave
+-             * latency, 2 s supervision timeout. */
+-            gap_set_connection_parameters(0x0030, 0x0030, 6, 12, 0, 200, 0, 0);
++            /* LE links: initiate at full scan, 7.5 ms interval (the shortest
++             * LE has; asked 7.5-15 the radio took 15: a report every ~29 ms),
++             * no slave latency, 2 s supervision timeout. */
++            gap_set_connection_parameters(0x0030, 0x0030, 6, 6, 0, 200, 0, 0);
+             update_bonds();
+             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
+             pairing(true);
+@@ -825,6 +826,13 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+     case GAP_EVENT_ADVERTISING_REPORT:
+         le_advert(packet);
+         break;
++    case HCI_EVENT_LE_META:
++        if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE) {
++            uint16_t i = hci_subevent_le_connection_update_complete_get_conn_interval(packet);
++            btpad_log("LE link now every %d.%02d ms (status %02x)", i * 125 / 100, i * 125 % 100,
++                      hci_subevent_le_connection_update_complete_get_status(packet));
++        }
++        break;
+     case HCI_EVENT_META_GAP:
+         if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE || !le.busy) break;
+         if (gap_subevent_le_connection_complete_get_status(packet)) {

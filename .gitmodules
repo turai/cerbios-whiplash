@@ -1,0 +1,3 @@
+[submodule "plugins/voicepad/opus"]
+	path = plugins/voicepad/opus
+	url = https://github.com/xiph/opus.git

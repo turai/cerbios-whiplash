@@ -1,0 +1,10 @@
+target/
+debian/.debhelper/
+debian/xvblade/
+debian/cargo-home/
+debian/files
+debian/*.substvars
+debian/debhelper-build-stamp
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.*

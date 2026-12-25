@@ -1,0 +1,23 @@
+[Unit]
+Description=xvblade ISO server
+Documentation=file:///usr/share/doc/xvblade/README.md
+After=network.target
+
+[Service]
+# For an xvblade.conf from before it had UDP_PORT
+Environment=UDP_PORT=28842
+EnvironmentFile=/etc/xvblade.conf
+ExecStart=/usr/bin/xvblade -p ${UDP_PORT} -d ${ISO_DIR} -s ${SHELF} $EXTRA_ARGS
+Restart=always
+RestartSec=5
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:48:50 +0100
+Subject: [PATCH] btpad: a silent radio is traced and reset, LE setup without
+ inquiry, forget drops the links, LE pads seen at once, battery
+
+The CYW43439 stopped reading our commands 3 ms after accepting an LE
+Connection Update to the interval the link already had (the Series pad asks
+for it), with an inquiry on and a DualSense connected (caught 2026-12-22; one
+trace). BTstack no longer sends that one (patches/btstack/0002), and no
+inquiry runs while an LE pad is set up. No freeze since; few tries so far.
+
+- The radio is asked for its address when quiet; silent for 8 s, the last 48
+  commands and events and the chip's state go to the log and the Pico resets.
+  BTstack's own errors are logged too.
+- Forget all drops the Classic links themselves: hid_host_disconnect left the
+  DualSense's up, and the pad on.
+- An LE pad is published at rest once connected: the Series pad sends nothing
+  until touched, so the Xbox did not see it.
+- LATCH reads 1 while a pad is being connected.
+- The Series pad's battery level goes into its snapshot.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modxo_modules/btpad/bthost.c | 157 ++++++++++++++++++++++++++++++++---
+ modxo_modules/btpad/btpad.c  |  37 +++++++++
+ modxo_modules/btpad/btpad.h  |   3 +
+ 3 files changed, 184 insertions(+), 13 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 3dbc1d0..e1ed05f 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -44,6 +44,9 @@ typedef struct {
+     bool le;              // Bluetooth LE (HID over GATT: Xbox Series pad), else Classic (DualSense)
+     hci_con_handle_t handle;  // LE: the link
+     uint16_t hids_cid;    // LE: hids_client's
++    uint16_t bas_cid;     // LE: battery_service_client's
++    uint8_t battery;      // LE: its snapshot flags (BTPAD_FLAG_BATTERY and tenths), 0 not known yet
++    uint8_t last[BTPAD_SNAPSHOT];  // LE: as published last, for a battery level that comes with no input
+     bool want;            // LE: a rumble not yet sent (hids_client takes one write at a time)
+     uint8_t want_left, want_right;
+     bool full_reports;   // DualSense sends report 0x31 (asked for with feature report 5)
+@@ -86,12 +89,14 @@ static bool connecting;           // an outgoing connection is being made: no in
+ 
+ static int count_bonds(void);
+ static uint32_t now_ms(void);
++static bool le_connecting(void);
+ 
+-// Inquiry runs while the pairing window is open and no connection is being made,
++// Inquiry runs while the pairing window is open and no connection is being made
++// (nor an LE pad set up: the radio chip froze with all of it at once, 2026-12-22),
+ // inq_len x 1.28 s at a time with inq_gap_ms between (bthost_poll restarts it).
+ static void look(void)
+ {
+-    if (pair_until && !dbg_no_inquiry && !inquiry_on && !connecting && (int32_t)(now_ms() - inq_next_ms) >= 0
++    if (pair_until && !dbg_no_inquiry && !inquiry_on && !connecting && !le_connecting() && (int32_t)(now_ms() - inq_next_ms) >= 0
+         && gap_inquiry_start(inq_len) == 0) inquiry_on = true;
+ }
+ 
+@@ -371,7 +376,7 @@ static void xbox_input(int slot, Conn *c, const uint8_t *r, uint16_t len)
+     if (len < 16 || r[0] != 0x01) return;
+     uint8_t s[BTPAD_SNAPSHOT];
+     memset(s, 0, sizeof s);
+-    s[0] = BTPAD_FLAG_PRESENT;
++    s[0] = BTPAD_FLAG_PRESENT | c->battery;
+     if (r[15] & 0x10) s[0] |= BTPAD_FLAG_GUIDE;
+     s[1] = r[13] >= 1 && r[13] <= 8 ? hat[r[13] - 1] : 0;
+     if (r[15] & 0x08) s[1] |= 0x10;  // Menu: Start
+@@ -390,6 +395,7 @@ static void xbox_input(int slot, Conn *c, const uint8_t *r, uint16_t len)
+     put16(s + 13, axis16(r + 3, true));
+     put16(s + 15, axis16(r + 5, false));
+     put16(s + 17, axis16(r + 7, true));
++    memcpy(c->last, s, sizeof c->last);
+     snapshot_in(slot, c, s);
+ }
+ 
+@@ -540,6 +546,12 @@ static void connected(bool le, uint16_t cid, hci_con_handle_t handle, bd_addr_t
+     bd_addr_copy(c->addr, addr);
+     c->active_ms = now_ms();
+     btpad_log("%s: player %d", bd_addr_to_str(addr), slot + 1);
++    if (le) {
++        // the Series pad sends nothing until it is touched: at rest until then, else the Xbox does not see it
++        static const uint8_t rest[BTPAD_SNAPSHOT] = { BTPAD_FLAG_PRESENT };
++        memcpy(c->last, rest, sizeof c->last);
++        btpad_publish(slot, rest);
++    }
+     update_bonds();
+     // a pad is in: the pairing window closes (its inquiry left gaps of 67-78 ms in
+     // the reports). More pads: BTPAD_CMD_PAIR, from the overlay or UIX later.
+@@ -563,6 +575,7 @@ static struct {
+     bd_addr_type_t addr_type;
+     uint32_t since;
+ } le = { .handle = HCI_CON_HANDLE_INVALID };
++static bool le_connecting(void) { return le.busy; }
+ static uint8_t hids_descriptors[512];
+ static btstack_packet_callback_registration_t sm_cb;
+ 
+@@ -698,6 +711,7 @@ static void le_advert(const uint8_t *packet)
+ static void le_connect_to(const bd_addr_t addr, bd_addr_type_t type, bool stored)
+ {
+     gap_stop_scan();
++    if (inquiry_on) gap_inquiry_stop();
+     le.scanning = false;
+     le.busy = true;
+     le.handle = HCI_CON_HANDLE_INVALID;
+@@ -762,6 +776,9 @@ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+         uint16_t bas_cid;
+         uint8_t bst = battery_service_client_connect(handle, battery_event, 60000, &bas_cid);
+         if (bst) btpad_log("battery_service_client_connect: error %02x", bst);
++        else
++            for (int i = 0; i < BTPAD_PADS; i++)
++                if (conns[i].used && conns[i].le && conns[i].handle == handle) conns[i].bas_cid = bas_cid;
+         break;
+     }
+     case GATTSERVICE_SUBEVENT_HID_SERVICE_DISCONNECTED: {
+@@ -793,8 +810,8 @@ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+     }
+ }
+ 
+-/* Battery Service (0x180F) of an LE pad: logged for now (does the Series
+- * pad have one, how fine, notified or polled). */
++/* Battery Service (0x180F) of an LE pad: the Series pad notifies it, in
++ * percent, first about 4 s after it connects. The snapshot has tenths. */
+ static void battery_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
+ {
+     (void)channel; (void)size;
+@@ -809,12 +826,20 @@ static void battery_event(uint8_t type, uint16_t channel, uint8_t *packet, uint1
+                   gattservice_subevent_battery_service_connected_get_poll_bitmap(packet));
+         break;
+     case GATTSERVICE_SUBEVENT_BATTERY_SERVICE_LEVEL: {
+-        static int last = -1;
+         int level = gattservice_subevent_battery_service_level_get_level(packet);
+         uint8_t st = gattservice_subevent_battery_service_level_get_att_status(packet);
+-        if (st || level != last)
+-            btpad_log("battery: %d%% (status %02x)", level, st);
+-        if (!st) last = level;
++        uint16_t cid = gattservice_subevent_battery_service_level_get_bas_cid(packet);
++        if (st) btpad_log("battery: status %02x", st);
++        if (level > 100) level = 100;
++        uint8_t flags = BTPAD_FLAG_BATTERY | (uint8_t)((level + 5) / 10 << 4);
++        for (int i = 0; !st && i < BTPAD_PADS; i++) {
++            Conn *c = &conns[i];
++            if (!c->used || !c->le || c->bas_cid != cid || c->battery == flags) continue;
++            btpad_log("player %d: battery %d%%", i + 1, level);
++            c->battery = flags;
++            c->last[0] = (c->last[0] & (BTPAD_FLAG_PRESENT | BTPAD_FLAG_GUIDE)) | flags;
++            btpad_publish(i, c->last);
++        }
+         break;
+     }
+     default:
+@@ -887,10 +912,112 @@ static void sm_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t s
+     }
+ }
+ 
++/* Is the radio chip still there? On 2026-12-22 it went silent as a Series pad
++ * connected beside a DualSense: no reports, no answer to any command, while
++ * core 0 ran on (so no watchdog) and nothing could be paired or dropped. When
++ * it has said nothing for RADIO_ASK_MS it is asked for its address, which it
++ * answers at once; silent for RADIO_DEAD_MS, the Pico is reset. */
++#define RADIO_ASK_MS 2000
++#define RADIO_DEAD_MS 8000
++static uint32_t heard_ms, asked_ms;
++
++/* What passed between BTstack and the chip last, for the log when it goes
++ * silent: commands and events (first bytes); of the data packets and the
++ * events that come all the time only how many, and when the last one came. */
++#define TRACE 48
++static struct { uint32_t ms; uint8_t kind, len, b[10]; } trace[TRACE];  // kind: '>' command, '<' event
++static uint32_t trace_n;
++static struct { uint32_t n, ms; } acl_in, acl_out, credits_in, credits_out, adverts_in;
++
++static void trace_packet(uint8_t type, uint8_t in, uint8_t *p, uint16_t len)
++{
++    uint32_t now = now_ms();
++    if (type == HCI_ACL_DATA_PACKET) {
++        if (in) acl_in.n++, acl_in.ms = now;
++        else acl_out.n++, acl_out.ms = now;
++        return;
++    }
++    if (type != HCI_EVENT_PACKET && type != HCI_COMMAND_DATA_PACKET) return;
++    if (in && p[0] >= 0x60) return;  // BTstack's own
++    if (in && p[0] == HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS) { credits_in.n++, credits_in.ms = now; return; }
++    if (in && p[0] == HCI_EVENT_LE_META && len > 2 && p[2] == HCI_SUBEVENT_LE_ADVERTISING_REPORT) { adverts_in.n++, adverts_in.ms = now; return; }
++    if (!in && p[0] == 0x35 && p[1] == 0x0C) { credits_out.n++, credits_out.ms = now; return; }  // Host Number Of Completed Packets
++    uint32_t i = trace_n++ % TRACE;
++    trace[i].ms = now;
++    trace[i].kind = in ? '<' : '>';
++    trace[i].len = len > 255 ? 255 : (uint8_t)len;
++    memset(trace[i].b, 0, sizeof trace[i].b);
++    memcpy(trace[i].b, p, len < sizeof trace[i].b ? len : sizeof trace[i].b);
++}
++
++static void trace_message(int level, const char *format, va_list args)
++{
++    char text[80];
++    (void)level;
++    vsnprintf(text, sizeof text, format, args);
++    btpad_log("btstack: %s", text);
++}
++
++static const hci_dump_t tracer = { .log_packet = trace_packet, .log_message = trace_message };
++
++/* The chip is silent: the trace into the log, a line every 40 ms (the Xbox
++ * reads 512 bytes every 50 ms), then its state three times, a second apart
++ * (does it still move?), then the reset. */
++static void radio_dead(uint32_t now)
++{
++    static uint32_t step, next_ms, first, count;
++    if (step && (int32_t)(now - next_ms) < 0) return;
++    next_ms = now + 40;
++    if (!step) {
++        count = trace_n < TRACE ? trace_n : TRACE;
++        first = trace_n - count;
++        btpad_log("radio silent since %lu ms; trace (> to it, < from it):", (unsigned long)heard_ms);
++    } else if (step <= count) {
++        uint32_t i = (first + step - 1) % TRACE;
++        const uint8_t *b = trace[i].b;
++        btpad_log("%c %lu [%u] %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x", trace[i].kind, (unsigned long)trace[i].ms, trace[i].len,
++                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]);
++    } else if (step == count + 1) {
++        btpad_log("data in %lu (last %lu), out %lu (last %lu), adverts %lu (last %lu)", (unsigned long)acl_in.n, (unsigned long)acl_in.ms,
++                  (unsigned long)acl_out.n, (unsigned long)acl_out.ms, (unsigned long)adverts_in.n, (unsigned long)adverts_in.ms);
++    } else if (step == count + 2) {
++        btpad_log("credits in %lu (last %lu), out %lu (last %lu); a command may go: %d", (unsigned long)credits_in.n,
++                  (unsigned long)credits_in.ms, (unsigned long)credits_out.n, (unsigned long)credits_out.ms, hci_can_send_command_packet_now());
++    } else if (step <= count + 5) {
++        btpad_radio_state();
++        next_ms = now + 1000;
++    } else {
++        btpad_radio_dead();
++    }
++    step++;
++}
++
++static void radio_check(uint32_t now)
++{
++    static bool dead;
++    if (dead) {  // seen through, even if it speaks again
++        radio_dead(now);
++        return;
++    }
++    if (hci_get_state() != HCI_STATE_WORKING) {
++        heard_ms = asked_ms = now;
++        return;
++    }
++    if (now - heard_ms < RADIO_ASK_MS) return;
++    if (now - heard_ms >= RADIO_DEAD_MS) {
++        dead = true;
++        return;
++    }
++    if (now - asked_ms < RADIO_ASK_MS || !hci_can_send_command_packet_now()) return;
++    asked_ms = now;
++    hci_send_cmd(&hci_read_bd_addr);
++}
++
+ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
+ {
+     (void)channel; (void)size;
+     if (type != HCI_EVENT_PACKET) return;
++    if (hci_event_packet_get_type(packet) < 0x60) heard_ms = now_ms();  // from the chip (BTstack's own are above)
+     bd_addr_t addr;
+     switch (hci_event_packet_get_type(packet)) {
+     case BTSTACK_EVENT_STATE:
+@@ -1161,6 +1288,8 @@ bool bthost_start(void)
+     hci_add_event_handler(&hci_cb);
+ #ifdef BTPAD_HCI_DUMP
+     hci_dump_init(hci_dump_embedded_stdout_get_instance());
++#else
++    hci_dump_init(&tracer);
+ #endif
+     modxo_flash_enter();  // loads the Bluetooth firmware, from flash too
+     hci_power_control(HCI_POWER_ON);
+@@ -1182,10 +1311,10 @@ void bthost_command(uint8_t command)
+     case BTPAD_CMD_PAIR_STOP: pairing(false); break;
+     case BTPAD_CMD_FORGET_ALL:
+         for (int i = 0; i < BTPAD_PADS; i++)
+-            if (conns[i].used) {
+-                if (conns[i].le) gap_disconnect(conns[i].handle);
+-                else hid_host_disconnect(conns[i].cid);
+-            }
++            if (conns[i].used && conns[i].le) gap_disconnect(conns[i].handle);
++        // Classic: the link itself (hid_host_disconnect leaves it up, and the pad on, for minutes)
++        for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
++            if (links[i].used) gap_disconnect(links[i].handle);
+         if (le.busy && le.handle != HCI_CON_HANDLE_INVALID) gap_disconnect(le.handle);
+         gap_delete_all_link_keys();
+         for (int i = 0; i < le_device_db_max_count(); i++) {
+@@ -1282,6 +1411,8 @@ void bthost_poll(void)
+ {
+     cyw43_arch_poll();
+     uint32_t now = now_ms();
++    radio_check(now);
++    btpad_set_connecting(connecting || le.busy);
+     if (pair_until && (int32_t)(pair_until - now) <= 0) pairing(false);
+     for (int i = 0; i < BTPAD_PADS; i++) {
+         Conn *c = &conns[i];
+diff --git a/modxo_modules/btpad/btpad.c b/modxo_modules/btpad/btpad.c
+index 1383e95..67d9e06 100644
+--- a/modxo_modules/btpad/btpad.c
++++ b/modxo_modules/btpad/btpad.c
+@@ -74,6 +74,9 @@ void btpad_set_state(uint8_t set, uint8_t clear)
+     state = (state & ~clear) | set;
+ }
+ 
++static volatile bool connecting;
++void btpad_set_connecting(bool on) { connecting = on; }
++
+ void btpad_set_bonds(int bonds)
+ {
+     if (bonds > 15) bonds = 15;
+@@ -255,6 +258,7 @@ static void port_read(uint16_t address, uint8_t *data)
+         *data = v;
+         break;
+     }
++    case BTPAD_LATCH: *data = connecting; break;
+     case BTPAD_DATA: *data = latch_pos < BTPAD_SNAPSHOT ? latch_buf[latch_pos++] : 0; break;
+     case BTPAD_STATE: *data = state; break;
+     case BTPAD_LOG:
+@@ -398,6 +402,32 @@ void __attribute__((used)) btpad_fault(uint32_t *frame, uint32_t exc_return)
+     for (;;) ;
+ }
+ 
++/* The radio chip stopped answering (bthost.c): reset the Pico, which loads the
++ * chip anew. Its four buffer indexes are kept for the next start's log: what
++ * we wrote but it did not take (it hung), or it wrote and we did not read. */
++#define RADIO_MAGIC 0xB7DEAD43u
++extern int cybt_awake(void), cybt_ready(void);  // cybt_shared_bus_driver.c
++void btpad_radio_state(void)
++{
++    struct { uint32_t to_in, to_out, from_in, from_out; } at = { 0 };
++    extern int cybt_get_bt_buf_index(void *index);
++    cybt_get_bt_buf_index(&at);
++    btpad_log("radio: to it %lx/%lx, from it %lx/%lx (written/read), awake %d, ready %d", (unsigned long)at.to_in,
++              (unsigned long)at.to_out, (unsigned long)at.from_in, (unsigned long)at.from_out, cybt_awake(), cybt_ready());
++}
++
++void btpad_radio_dead(void)
++{
++    struct { uint32_t to_in, to_out, from_in, from_out; } at = { 0 };
++    extern int cybt_get_bt_buf_index(void *index);  // cybt_shared_bus_driver.c
++    watchdog_hw->scratch[0] = RADIO_MAGIC;  // first: an index out of range ends in btpad_fault instead
++    cybt_get_bt_buf_index(&at);
++    watchdog_hw->scratch[1] = at.to_in << 16 | (at.to_out & 0xFFFF);
++    watchdog_hw->scratch[2] = at.from_in << 16 | (at.from_out & 0xFFFF);
++    watchdog_enable(1, false);
++    for (;;) ;
++}
++
+ // the vector name once the SDK's CMSIS renames the exceptions (isr_hardfault)
+ void __attribute__((naked, used)) HardFault_Handler(void)
+ {
+@@ -440,6 +470,13 @@ static void note_fault(void)
+     btpad_log("pico start: chip_reset %05lx, watchdog reason %lx, scratch0 %08lx%s", (unsigned long)chip,
+               (unsigned long)why, (unsigned long)s0, s0 == OFF_MAGIC ? " (after an Xbox off)" : "");
+     if (s0 == OFF_MAGIC) watchdog_hw->scratch[0] = 0;
++    if (watchdog_hw->scratch[0] == RADIO_MAGIC) {
++        uint32_t to = watchdog_hw->scratch[1], from = watchdog_hw->scratch[2];
++        btpad_log("previous run: the radio stopped answering (to it %lx/%lx, from it %lx/%lx)", (unsigned long)(to >> 16),
++                  (unsigned long)(to & 0xFFFF), (unsigned long)(from >> 16), (unsigned long)(from & 0xFFFF));
++        watchdog_hw->scratch[0] = 0;
++        return;
++    }
+     if (watchdog_hw->scratch[0] == ARMED_MAGIC) {
+         btpad_log("previous run hung: core 0 missed the %d ms watchdog", WATCHDOG_MS);
+         watchdog_hw->scratch[0] = 0;
+diff --git a/modxo_modules/btpad/btpad.h b/modxo_modules/btpad/btpad.h
+index 21a0cb2..a6f324f 100644
+--- a/modxo_modules/btpad/btpad.h
++++ b/modxo_modules/btpad/btpad.h
+@@ -15,6 +15,9 @@
+ void btpad_core0(bool xbox_active);   // core 0's loop body (sleeps when idle)
+ void btpad_publish(int pad, const uint8_t snapshot[BTPAD_SNAPSHOT]);
+ void btpad_absent(int pad);
++void btpad_set_connecting(bool on);  // a pad is being connected
++void btpad_radio_state(void);  // into the log: the radio chip's buffer indexes and flags
++void btpad_radio_dead(void);  // resets the Pico (does not return)
+ bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right);  // true: changed since the last take
+ void btpad_log(const char *format, ...);  // a line to USB stdio and the mailbox's LOG port
+ void btpad_set_state(uint8_t set, uint8_t clear);

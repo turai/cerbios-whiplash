@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:43:31 +0100
+Subject: [PATCH] btpad: Xbox Series pad input over Bluetooth LE (hids_client
+ reports come typed HCI_EVENT_GATTSERVICE_META)
+
+---
+ modxo_modules/btpad/bthost.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 23e4faa..602259a 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -658,7 +658,10 @@ static void le_done(void)
+ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
+ {
+     (void)channel; (void)size;
+-    if (type != HCI_EVENT_PACKET || hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META) return;
++    // hids_client hands its reports over with the type HCI_EVENT_GATTSERVICE_META (the rest: HCI_EVENT_PACKET)
++    if ((type != HCI_EVENT_PACKET && type != HCI_EVENT_GATTSERVICE_META) ||
++        hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META)
++        return;
+     switch (hci_event_gattservice_meta_get_subevent_code(packet)) {
+     case GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED: {
+         uint8_t st = gattservice_subevent_hid_service_connected_get_status(packet);
+@@ -684,6 +687,15 @@ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+     }
+     case GATTSERVICE_SUBEVENT_HID_REPORT: {
+         Conn *c = by_hids_cid(gattservice_subevent_hid_report_get_hids_cid(packet));
++        static int shown;  // the first few, for the log
++        if (shown < 4) {
++            const uint8_t *r = gattservice_subevent_hid_report_get_report(packet);
++            uint16_t n = gattservice_subevent_hid_report_get_report_len(packet);
++            shown++;
++            btpad_log("LE report %u bytes: %02x %02x %02x %02x %02x %02x %02x %02x", n, r[0], n > 1 ? r[1] : 0,
++                      n > 2 ? r[2] : 0, n > 3 ? r[3] : 0, n > 4 ? r[4] : 0, n > 5 ? r[5] : 0, n > 6 ? r[6] : 0,
++                      n > 7 ? r[7] : 0);
++        }
+         if (c) xbox_input((int)(c - conns), c, gattservice_subevent_hid_report_get_report(packet),
+                           gattservice_subevent_hid_report_get_report_len(packet));
+         break;

@@ -1,0 +1,1740 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:16:40 +0100
+Subject: [PATCH] official_picow: Pico W board with Bluetooth pads (btpad)
+
+The official Pico pinout on a Pico W. GPIO25 is the radio's chip select there,
+so the status LED is driven through the radio once it is up.
+
+btpad (modxo_modules/btpad): BTstack's Classic HID host on core 0, which stock
+Modxo leaves idle; pads reach the Xbox through an LPC I/O mailbox at
+0xDEB0-0xDEBF (btpad_mailbox.h, shared with the Cerbios usbpad plugin).
+
+Flash: the radio's firmware and the stored pairings take the last 256 KB bank
+(0x1C0000), which flashrom then refuses to erase or program.
+---
+ CMakeLists.txt                        |   6 +
+ boards/official_picow.cmake           |  77 +++
+ modxo/sdcard/src/src/crash.c          |   3 +-
+ modxo_modules/btpad/CMakeLists.txt    |  31 +
+ modxo_modules/btpad/bthost.c          | 926 ++++++++++++++++++++++++++
+ modxo_modules/btpad/btpad.c           | 414 ++++++++++++
+ modxo_modules/btpad/btpad.h           |  28 +
+ modxo_modules/btpad/btpad_fw.ld       |  11 +
+ modxo_modules/btpad/btstack_config.h  |  52 ++
+ modxo_modules/flashrom/CMakeLists.txt |   3 +
+ modxo_modules/flashrom/flashrom.c     |   9 +
+ src/main.c                            |  14 +
+ 12 files changed, 1573 insertions(+), 1 deletion(-)
+ create mode 100644 boards/official_picow.cmake
+ create mode 100644 modxo_modules/btpad/CMakeLists.txt
+ create mode 100644 modxo_modules/btpad/bthost.c
+ create mode 100644 modxo_modules/btpad/btpad.c
+ create mode 100644 modxo_modules/btpad/btpad.h
+ create mode 100644 modxo_modules/btpad/btpad_fw.ld
+ create mode 100644 modxo_modules/btpad/btstack_config.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index afac8e7..c0e93e4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -97,6 +97,12 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
+     lpc_mapper
+ )
+ 
++if(MODXO_BT)
++    # Bluetooth pads (modxo_modules/btpad), and the radio firmware placed in the reserved bank
++    target_link_libraries(${PROJECT_NAME} PRIVATE btpad)
++    target_link_options(${PROJECT_NAME} PRIVATE -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/modxo_modules/btpad/btpad_fw.ld)
++endif()
++
+ set(PICO_DEFAULT_BINARY_TYPE copy_to_ram)
+ pico_enable_stdio_usb(${PROJECT_NAME} 1)
+ pico_enable_stdio_uart(${PROJECT_NAME} 0)
+diff --git a/boards/official_picow.cmake b/boards/official_picow.cmake
+new file mode 100644
+index 0000000..737c3e2
+--- /dev/null
++++ b/boards/official_picow.cmake
+@@ -0,0 +1,77 @@
++#LPC GPIOs
++set(GPIOS STRING 123)
++set(LPC_LAD_START 0)
++set(LPC_CLK       4)
++set(LPC_LFRAME    5)
++set(GPIO_D0       6)
++set(LPC_RESET     7)
++set(LPC_ON        8)
++set(LPC_SERIRQ    28)
++
++#LCD_PORT GPIOs
++set(LCD_PORT_I2C_ENABLE true)
++set(LCD_PORT_I2C_INST i2c1)
++set(LCD_PORT_I2C_SDA 18)
++set(LCD_PORT_I2C_SCL 19)
++
++set(LCD_PORT_SPI_ENABLE true)
++set(LCD_PORT_SPI_INST spi0)
++set(LCD_PORT_SPI_MOSI ${LCD_PORT_I2C_SCL})
++set(LCD_PORT_SPI_CLK  ${LCD_PORT_I2C_SDA})
++set(LCD_PORT_SPI_CSN1  27)
++set(LCD_PORT_SPI_CSN2  26)
++
++#SD_CARD GPIOs
++set(SD_CARD_SPI_ENABLE true)
++set(SD_CARD_SPI_INST spi1)
++set(SD_CARD_SPI_CSN 13)
++set(SD_CARD_SPI_CLK 14)
++set(SD_CARD_SPI_MISO 12)
++set(SD_CARD_SPI_MOSI 15)
++
++#UART GPIOs
++set(UART_ENABLE true)
++set(UART_INST uart0)
++set(UART_TX 16)
++set(UART_RX 17)
++
++#RGB LED GPIOs
++set(LED_STRIP1_PWR 31)
++set(LED_STRIP1 22)
++
++#EXPANSION PORT
++set(EXPANSION_PORT_I2C_INST i2c0)
++set(EXPANSION_PORT_I2C_SDA 20)
++set(EXPANSION_PORT_I2C_SCL 21)
++
++#STATUS LED
++set(LED_STATUS_ON_LEVEL 1)
++set(LED_STATUS_OFF_LEVEL 0)
++set(LED_STATUS_PIN -1)  # GPIO25 is the radio's chip select on a Pico W; its LED is on the radio
++
++#LED STRIP PIXEL FORMAT
++set(RGB_STATUS_PIXEL_FORMAT PIXEL_FORMAT_GRB)
++set(STRIP1_PIXEL_FORMAT PIXEL_FORMAT_GRB)
++set(STRIP2_PIXEL_FORMAT PIXEL_FORMAT_GRB)
++
++#MODXO VARIANT
++set(MODXO_VARIANT MODXO_VARIANT_OFFICIAL_PICO)  # same pinout: PrometheOS sees an official Pico
++
++# Pico W: official_pico's pinout plus Bluetooth pads (modxo_modules/btpad).
++set(PICO_BOARD pico_w)
++set(BOARD_FLASH_SIZE 2097152)
++set(MODXO_BT 1)
++set(MODXO_NO_SDCARD 1)  # no SD slot on a Pico W, and its RAM is needed for BTstack
++add_compile_definitions(
++    MODXO_BT=1
++    MODXO_NO_SDCARD=1
++    CYW43_LWIP=0  # Bluetooth only, no network stack
++    # 266 MHz / 5 / 2 per bit: 26.6 MHz on the radio's SPI (13.3 MHz at 133)
++    CYW43_PIO_CLOCK_DIV_INT=5
++    # the radio's firmware is placed in the reserved bank by btpad_fw.ld
++    "CYW43_RESOURCE_ATTRIBUTE=__attribute__((section(\".btpad_fw\"), aligned(4)))"
++    PICO_FLASH_BANK_STORAGE_OFFSET=0x1FE000
++    PICO_FLASH_BANK_TOTAL_SIZE=8192
++    # core 1 runs from RAM (copy_to_ram) and never joins a multicore lockout
++    PICO_FLASH_ASSUME_CORE1_SAFE=1
++)
+diff --git a/modxo/sdcard/src/src/crash.c b/modxo/sdcard/src/src/crash.c
+index 18bbc5a..5c7f183 100644
+--- a/modxo/sdcard/src/src/crash.c
++++ b/modxo/sdcard/src/src/crash.c
+@@ -209,7 +209,8 @@ void Hardfault_HandlerC(uint32_t const *faultStackAddr) {
+ 
+     reset();
+ }
+-__attribute__((naked)) void isr_hardfault(void) {
++// weak: a board may bring its own (BKPT in reset() locks the core up with no debugger)
++__attribute__((naked, weak)) void isr_hardfault(void) {
+     __asm volatile(
+         " movs r0,#4 \n"
+         " movs r1, lr \n"
+diff --git a/modxo_modules/btpad/CMakeLists.txt b/modxo_modules/btpad/CMakeLists.txt
+new file mode 100644
+index 0000000..5a15dc1
+--- /dev/null
++++ b/modxo_modules/btpad/CMakeLists.txt
+@@ -0,0 +1,31 @@
++# btpad: only in boards that set MODXO_BT (official_picow).
++if(NOT MODXO_BT)
++    return()
++endif()
++
++add_library(btpad STATIC
++    ${CMAKE_CURRENT_LIST_DIR}/btpad.c
++    ${CMAKE_CURRENT_LIST_DIR}/bthost.c
++)
++# btpad_mailbox.h is shared with the Cerbios plugin, in the whiplash tree
++# (build.sh checks this tree out at modxo/build/src).
++set(WHIPLASH_MODXO "${CMAKE_SOURCE_DIR}/../.." CACHE PATH "whiplash's modxo/ directory (btpad_mailbox.h)")
++target_include_directories(btpad PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${WHIPLASH_MODXO})
++target_link_libraries(btpad PUBLIC
++    modxo
++    pico_stdlib
++    pico_cyw43_arch_poll
++    pico_btstack_classic
++    pico_btstack_ble
++    pico_btstack_cyw43
++)
++
++# BTstack for size, not speed: Modxo is copy_to_ram, and with LE its code at
++# -O3 neither fits Modxo's 248 KB of flash nor RAM. Radio work is not hot.
++foreach(lib pico_btstack_base pico_btstack_ble pico_btstack_classic)
++    get_target_property(srcs ${lib} INTERFACE_SOURCES)
++    if(srcs)
++        set_source_files_properties(${srcs} DIRECTORY ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
++            PROPERTIES COMPILE_OPTIONS "-Os")
++    endif()
++endforeach()
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+new file mode 100644
+index 0000000..0f10c4a
+--- /dev/null
++++ b/modxo_modules/btpad/bthost.c
+@@ -0,0 +1,926 @@
++/* bthost: the Pico W's radio, BTstack's HID hosts, the DualSense (Classic)
++ * and the Xbox Series pad (LE, HID over GATT).
++ * Runs on core 0 only (cyw43_arch in poll mode: bthost_poll drives it).
++ *
++ * Pairing, while the window is open (60 s from power-on, or BTPAD_CMD_PAIR):
++ * a DualSense in pairing mode (Create + PS held until the light bar
++ * double-blinks) is found by an inquiry; an Xbox pad in pairing mode (its
++ * pair button held until the Xbox button flashes fast) by an LE scan. A
++ * paired DualSense reconnects itself (it pages us) when PS is pressed; a
++ * paired Xbox pad advertises when switched on, and we connect to it.
++ * Outside the window, pads without a stored pairing are ignored.
++ *
++ * Player slots: lowest free slot at connection, freed at disconnection. */
++#include <stdio.h>
++#include <string.h>
++#include <pico/cyw43_arch.h>
++#include <pico/time.h>
++#include <hardware/pio.h>
++#include "btstack.h"
++#include "hci_dump_embedded_stdout.h"
++#include "btpad.h"
++
++#define PAIR_WINDOW_MS 60000
++#define MAX_BONDS 16  // eight Classic (link keys) and eight LE (le_device_db)
++
++typedef struct {
++    bool used;
++    bool le;              // Bluetooth LE (HID over GATT: Xbox Series pad), else Classic (DualSense)
++    hci_con_handle_t handle;  // LE: the link
++    uint16_t hids_cid;    // LE: hids_client's
++    bool want;            // LE: a rumble not yet sent (hids_client takes one write at a time)
++    uint8_t want_left, want_right;
++    bool full_reports;   // DualSense sends report 0x31 (asked for with feature report 5)
++    uint8_t setup;        // DualSense output: 0 release its light bar, 1 player LEDs, 2 done
++    uint8_t out_seq;
++    uint16_t cid;
++    bd_addr_t addr;
++    uint8_t out[78];      // the output report being sent (BTstack sends from here)
++    uint32_t last_out_ms;
++    uint32_t asked_ms;    // feature report 5 last asked for
++    uint8_t asks;
++    uint8_t seen[BTPAD_SNAPSHOT];  // the last snapshot, for activity
++    uint32_t active_ms;   // last button press or stick move
++    uint32_t combo_ms;    // PS + Options held since (0: not held)
++} Conn;
++static Conn conns[BTPAD_PADS];  // by player slot
++
++/* Turning a pad off the way DS4Windows does: the host drops the link and
++ * the pad powers down. On PS + Options held for SLEEP_COMBO_MS, or after
++ * sleep_idle_ms (BTPAD_CMD_IDLE) with no button press or stick move. */
++#define SLEEP_COMBO_MS 1000
++static uint32_t sleep_idle_ms = 10 * 60 * 1000;  // BTPAD_CMD_IDLE; 0 never
++#define STICK_DEADZONE 4096
++
++// The ACL link of each connected address (HCI handles), for dropping it.
++static struct { bool used; bd_addr_t addr; hci_con_handle_t handle; } links[BTPAD_PADS + 2];
++
++static uint8_t hid_descriptors[1024];
++static btstack_packet_callback_registration_t hci_cb;
++static uint32_t pair_until;       // 0: closed
++static bool inquiry_on;
++static bool connecting;           // an outgoing connection is being made: no inquiry meanwhile
++
++static int count_bonds(void);
++
++// Inquiry runs while the pairing window is open and no connection is being made.
++static void look(void)
++{
++    if (pair_until && !inquiry_on && !connecting && gap_inquiry_start(5) == 0) inquiry_on = true;  // 6.4 s at a time
++}
++
++static uint32_t now_ms(void)
++{
++    return to_ms_since_boot(get_absolute_time());
++}
++
++static Conn *by_cid(uint16_t cid)
++{
++    for (int i = 0; i < BTPAD_PADS; i++)
++        if (conns[i].used && !conns[i].le && conns[i].cid == cid) return &conns[i];
++    return NULL;
++}
++
++static Conn *by_hids_cid(uint16_t cid)
++{
++    for (int i = 0; i < BTPAD_PADS; i++)
++        if (conns[i].used && conns[i].le && conns[i].hids_cid == cid) return &conns[i];
++    return NULL;
++}
++
++static bool connected_addr(const bd_addr_t addr)
++{
++    for (int i = 0; i < BTPAD_PADS; i++)
++        if (conns[i].used && !bd_addr_cmp(conns[i].addr, addr)) return true;
++    return false;
++}
++
++static int free_slot(void)
++{
++    for (int i = btpad_fake_on() ? 1 : 0; i < BTPAD_PADS; i++)
++        if (!conns[i].used) return i;
++    return -1;
++}
++
++static int count_bonds(void)
++{
++    btstack_link_key_iterator_t it;
++    bd_addr_t addr;
++    link_key_t key;
++    link_key_type_t type;
++    int n = 0;
++    if (!gap_link_key_iterator_init(&it)) return 0;
++    while (gap_link_key_iterator_get_next(&it, addr, key, &type)) n++;
++    gap_link_key_iterator_done(&it);
++    return n + le_device_db_count();
++}
++
++// LE pairings (SM stores them in le_device_db): the index of addr's, or -1.
++static int le_bond(const bd_addr_t addr, int type)
++{
++    for (int i = 0; i < le_device_db_max_count(); i++) {
++        int t;
++        bd_addr_t a;
++        sm_key_t irk;
++        le_device_db_info(i, &t, a, irk);
++        if (t != BD_ADDR_TYPE_UNKNOWN && t == type && !bd_addr_cmp(a, addr)) return i;
++    }
++    return -1;
++}
++
++static void update_bonds(void)
++{
++    btpad_set_bonds(count_bonds());
++}
++
++static void pairing(bool on)
++{
++    if (on && count_bonds() >= MAX_BONDS) {
++        btpad_log("pairing: %d pads stored, forget some first", MAX_BONDS);
++        on = false;
++    }
++    if (on) {
++        pair_until = now_ms() + PAIR_WINDOW_MS;
++        if (!pair_until) pair_until = 1;
++        btpad_set_state(BTPAD_STATE_PAIRING, 0);
++        btpad_log("pairing: looking for pads for %d s", PAIR_WINDOW_MS / 1000);
++        look();
++    } else {
++        if (pair_until) btpad_log("pairing: closed");
++        pair_until = 0;
++        btpad_set_state(0, BTPAD_STATE_PAIRING);
++        if (inquiry_on) gap_inquiry_stop();
++    }
++}
++
++// --- DualSense ---
++
++static void put16(uint8_t *at, int v)
++{
++    at[0] = (uint8_t)v;
++    at[1] = (uint8_t)(v >> 8);
++}
++
++static int axis8(uint8_t value, bool invert)
++{
++    int v = (int)value - 128;
++    if (v >= -8 && v <= 8) return 0;
++    v *= 258;
++    if (invert) v = -v;
++    if (v > 32767) v = 32767;
++    if (v < -32768) v = -32768;
++    return v;
++}
++
++/* d: from LX on (USB report 1 from its byte 1; Bluetooth report 0x31 from
++ * byte 2, report 1 from byte 1), b: the first button byte, l2: analog L2,
++ * battery: the status byte or -1. As usbpad's from_sony. */
++static void sony_to_snapshot(const uint8_t *d, int b, int l2, int battery, uint8_t *s)
++{
++    static const uint8_t hat[8] = { 0x01, 0x09, 0x08, 0x0A, 0x02, 0x06, 0x04, 0x05 };
++    memset(s, 0, BTPAD_SNAPSHOT);
++    s[0] = BTPAD_FLAG_PRESENT;
++    if (d[b + 2] & 0x01) s[0] |= BTPAD_FLAG_GUIDE;
++    if (battery >= 0) {
++        int level = battery & 0x0F;
++        if ((battery >> 4) == 2) level = 10;  // full
++        if (level > 10) level = 10;
++        s[0] |= BTPAD_FLAG_BATTERY | (uint8_t)(level << 4);
++    }
++    uint8_t h = d[b] & 0x0F;
++    s[1] = h < 8 ? hat[h] : 0;
++    if (d[b + 1] & 0x20) s[1] |= 0x10;  // Options: Start
++    if (d[b + 1] & 0x10) s[1] |= 0x20;  // Create: Back
++    if (d[b + 1] & 0x40) s[1] |= 0x40;  // L3
++    if (d[b + 1] & 0x80) s[1] |= 0x80;  // R3
++    s[3] = d[b] & 0x20 ? 0xFF : 0;      // A: Cross
++    s[4] = d[b] & 0x40 ? 0xFF : 0;      // B: Circle
++    s[5] = d[b] & 0x10 ? 0xFF : 0;      // X: Square
++    s[6] = d[b] & 0x80 ? 0xFF : 0;      // Y: Triangle
++    s[7] = d[b + 1] & 0x02 ? 0xFF : 0;  // Black: R1
++    s[8] = d[b + 1] & 0x01 ? 0xFF : 0;  // White: L1
++    s[9] = d[l2];
++    s[10] = d[l2 + 1];
++    put16(s + 11, axis8(d[0], false));
++    put16(s + 13, axis8(d[1], true));
++    put16(s + 15, axis8(d[2], false));
++    put16(s + 17, axis8(d[3], true));
++}
++
++// report: as BTstack gives it, from the A1 header on.
++static uint32_t now_ms(void);
++
++static void turn_off(int slot, Conn *c, const char *why)
++{
++    if (c->le) {
++        btpad_log("player %d: turned off (%s)", slot + 1, why);
++        gap_disconnect(c->handle);
++        return;
++    }
++    for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
++        if (links[i].used && !bd_addr_cmp(links[i].addr, c->addr)) {
++            btpad_log("player %d: turned off (%s)", slot + 1, why);
++            gap_disconnect(links[i].handle);
++            return;
++        }
++    btpad_log("player %d: no link to drop", slot + 1);
++    hid_host_disconnect(c->cid);
++}
++
++// Buttons, triggers or a stick past the deadzone changed since the last report.
++static bool moved(const uint8_t *a, const uint8_t *b)
++{
++    if ((a[0] ^ b[0]) & BTPAD_FLAG_GUIDE) return true;
++    for (int i = 1; i < 11; i++)
++        if (a[i] != b[i]) return true;
++    for (int i = 11; i + 1 < BTPAD_SNAPSHOT; i += 2) {
++        int x = (int16_t)(a[i] | a[i + 1] << 8), y = (int16_t)(b[i] | b[i + 1] << 8);
++        if (x - y > STICK_DEADZONE || y - x > STICK_DEADZONE) return true;
++    }
++    return false;
++}
++
++static void snapshot_in(int slot, Conn *c, const uint8_t *s);
++
++static void ds5_input(int slot, Conn *c, const uint8_t *report, uint16_t len)
++{
++    uint8_t s[BTPAD_SNAPSHOT];
++    if (len >= 2 + 54 && report[1] == 0x31) {
++        // 0x31: A1 31 tag, then USB report 1's fields from LX (battery at USB 53)
++        c->full_reports = true;
++        sony_to_snapshot(report + 3, 7, 4, report[3 + 52], s);
++    } else if (len >= 2 + 9 && report[1] == 0x01 && !c->full_reports) {
++        // the short report before feature report 5 was read: the DualShock 4's layout
++        sony_to_snapshot(report + 2, 4, 7, -1, s);
++    } else {
++        return;
++    }
++    snapshot_in(slot, c, s);
++}
++
++// A pad's new snapshot: published, watched for activity and Guide + Start held.
++static void snapshot_in(int slot, Conn *c, const uint8_t *s)
++{
++    btpad_publish(slot, s);
++    uint32_t now = now_ms();
++    if (moved(s, c->seen)) {
++        memcpy(c->seen, s, sizeof c->seen);
++        c->active_ms = now;
++    }
++    if ((s[0] & BTPAD_FLAG_GUIDE) && (s[1] & 0x10)) {  // PS + Options, Xbox + Menu
++        if (!c->combo_ms) c->combo_ms = now | 1;
++        else if (now - c->combo_ms >= SLEEP_COMBO_MS) {
++            c->combo_ms = 0;
++            turn_off(slot, c, "Guide + Start");
++        }
++    } else {
++        c->combo_ms = 0;
++    }
++}
++
++// --- Xbox Series pad (Bluetooth LE) ---
++
++static int axis16(const uint8_t *p, bool invert)
++{
++    int v = (int)(p[0] | p[1] << 8) - 32768;
++    if (invert) v = -v - 1;  // 0 (top) gives 32767, 65535 gives -32768
++    return v;
++}
++
++/* Input report 1 (firmware 5, as SDL reads it), report id first: LX LY RX RY
++ * 16-bit from 0 (left, top) with 0x8000 the middle, LT RT 10-bit, the hat
++ * (1 up, clockwise to 8; else centred), then buttons: [14] A 01 B 02 X 08
++ * Y 10 LB 40 RB 80, [15] View 04 Menu 08 Guide 10 LS 20 RS 40, [16] Share 01. */
++static void xbox_input(int slot, Conn *c, const uint8_t *r, uint16_t len)
++{
++    static const uint8_t hat[8] = { 0x01, 0x09, 0x08, 0x0A, 0x02, 0x06, 0x04, 0x05 };
++    if (len < 16 || r[0] != 0x01) return;
++    uint8_t s[BTPAD_SNAPSHOT];
++    memset(s, 0, sizeof s);
++    s[0] = BTPAD_FLAG_PRESENT;
++    if (r[15] & 0x10) s[0] |= BTPAD_FLAG_GUIDE;
++    s[1] = r[13] >= 1 && r[13] <= 8 ? hat[r[13] - 1] : 0;
++    if (r[15] & 0x08) s[1] |= 0x10;  // Menu: Start
++    if (r[15] & 0x04) s[1] |= 0x20;  // View: Back
++    if (r[15] & 0x20) s[1] |= 0x40;  // LS
++    if (r[15] & 0x40) s[1] |= 0x80;  // RS
++    s[3] = r[14] & 0x01 ? 0xFF : 0;  // A
++    s[4] = r[14] & 0x02 ? 0xFF : 0;  // B
++    s[5] = r[14] & 0x08 ? 0xFF : 0;  // X
++    s[6] = r[14] & 0x10 ? 0xFF : 0;  // Y
++    s[7] = r[14] & 0x80 ? 0xFF : 0;  // Black: RB
++    s[8] = r[14] & 0x40 ? 0xFF : 0;  // White: LB
++    s[9] = (uint8_t)(((r[9] | r[10] << 8) & 0x3FF) >> 2);
++    s[10] = (uint8_t)(((r[11] | r[12] << 8) & 0x3FF) >> 2);
++    put16(s + 11, axis16(r + 1, false));
++    put16(s + 13, axis16(r + 3, true));
++    put16(s + 15, axis16(r + 5, false));
++    put16(s + 17, axis16(r + 7, true));
++    snapshot_in(slot, c, s);
++}
++
++/* Output report 3: enable (0F: both triggers and both motors), LT RT left
++ * (strong) right (weak) motor 0-100, on 2.55 s, off 0, repeated 0xEB times:
++ * on until the next. */
++static bool xbox_rumble(Conn *c, uint8_t left, uint8_t right)
++{
++    uint8_t *o = c->out;
++    o[0] = 0x0F;
++    o[1] = 0;
++    o[2] = 0;
++    o[3] = (uint8_t)((left * 100 + 127) / 255);
++    o[4] = (uint8_t)((right * 100 + 127) / 255);
++    o[5] = 0xFF;
++    o[6] = 0;
++    o[7] = 0xEB;
++    return hids_client_send_write_report(c->hids_cid, 0x03, HID_REPORT_TYPE_OUTPUT, o, 8) == ERROR_CODE_SUCCESS;
++}
++
++static uint32_t crc32_bytes(uint32_t crc, const uint8_t *p, int n)
++{
++    while (n--) {
++        crc ^= *p++;
++        for (int k = 0; k < 8; k++) crc = crc & 1 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
++    }
++    return crc;
++}
++
++/* Bluetooth output report 0x31 (78 bytes): 31, seq << 4, 10, then the 47
++ * bytes of USB report 2 after its id (usbpad's ds5_output), CRC32 over
++ * A2 31 ... in the last four. what: 0 rumble, 1 release the light bar, 2
++ * player LEDs and colour. */
++static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
++{
++    static const uint8_t leds[4] = { 0x04, 0x0A, 0x15, 0x1B };
++    static const uint8_t colours[4][3] = { { 0, 0, 64 }, { 64, 0, 0 }, { 0, 64, 0 }, { 64, 0, 64 } };
++    uint8_t *o = c->out;
++    memset(o, 0, sizeof c->out);
++    o[0] = 0x31;
++    o[1] = (uint8_t)(c->out_seq++ << 4);
++    o[2] = 0x10;
++    uint8_t *u = o + 2;  // u[k] = USB report 2's byte k (k >= 1)
++    if (what == 0) {
++        u[1] = 0x03;
++        u[39] = 0x04;
++        u[3] = small;
++        u[4] = big;
++    } else if (what == 1) {
++        u[39] = 0x02;
++        u[42] = 0x02;
++    } else {
++        u[2] = 0x14;
++        u[44] = leds[slot];
++        for (int i = 0; i < 3; i++) u[45 + i] = colours[slot][i];
++    }
++    static const uint8_t a2 = 0xA2;
++    uint32_t crc = ~crc32_bytes(crc32_bytes(0xFFFFFFFFu, &a2, 1), o, 74);
++    o[74] = (uint8_t)crc; o[75] = (uint8_t)(crc >> 8); o[76] = (uint8_t)(crc >> 16); o[77] = (uint8_t)(crc >> 24);
++    hid_host_send_report(c->cid, 0x31, o + 1, 77);
++    c->last_out_ms = now_ms();
++}
++
++// --- BTstack events ---
++
++// cid: Classic hid_host's; LE: hids_client's, on the link handle.
++static void connected(bool le, uint16_t cid, hci_con_handle_t handle, bd_addr_t addr)
++{
++    int slot = free_slot();
++    if (slot < 0) {
++        btpad_log("%s: no free player, disconnecting", bd_addr_to_str(addr));
++        if (le) gap_disconnect(handle);
++        else hid_host_disconnect(cid);
++        return;
++    }
++    Conn *c = &conns[slot];
++    memset(c, 0, sizeof *c);
++    c->used = true;
++    c->le = le;
++    if (le) {
++        c->hids_cid = cid;
++        c->handle = handle;
++        c->full_reports = true;  // (DualSense only)
++        c->setup = 2;
++    } else {
++        c->cid = cid;
++    }
++    bd_addr_copy(c->addr, addr);
++    c->active_ms = now_ms();
++    btpad_log("%s: player %d", bd_addr_to_str(addr), slot + 1);
++    update_bonds();
++}
++
++/* Bluetooth LE pads (HID over GATT). We scan while the pairing window is
++ * open (for pads advertising the HID service) or while LE pads are stored
++ * (they advertise when switched on; we connect, as a phone would). One LE
++ * connection is set up at a time: connect, encrypt (pair, or the stored
++ * keys), hids_client finds the HID service and turns its reports on. */
++#define LE_CONNECT_MS 4000    // connect attempt given up after
++#define LE_SETUP_MS 30000     // link up but no HID service yet: dropped after
++static struct {
++    bool scanning, scan_pairing;  // scan on, and with the pairing settings
++    bool busy;                    // a pad being set up
++    hci_con_handle_t handle;      // its link, once up
++    bd_addr_t addr;
++    bd_addr_type_t addr_type;
++    uint32_t since;
++} le = { .handle = HCI_CON_HANDLE_INVALID };
++static uint8_t hids_descriptors[512];
++static btstack_packet_callback_registration_t sm_cb;
++
++static void le_look(void)
++{
++    bool want = !le.busy && free_slot() >= 0 && (pair_until || le_device_db_count() > 0);
++    bool pairing_scan = pair_until != 0;
++    if (le.scanning && (!want || le.scan_pairing != pairing_scan)) {
++        gap_stop_scan();
++        le.scanning = false;
++    }
++    if (want && !le.scanning) {
++        /* While pairing: active (scan responses too), 15 ms of every 60.
++         * Otherwise passive, 10 ms of every 100: a stored pad switched on
++         * advertises every 20-30 ms. The radio shares its time with Classic
++         * page scan (the DualSense), so it stays short. */
++        if (pairing_scan) gap_set_scan_parameters(1, 96, 24);
++        else gap_set_scan_parameters(0, 160, 16);
++        gap_start_scan();
++        le.scanning = true;
++        le.scan_pairing = pairing_scan;
++    }
++}
++
++// A pad to pair with: the HID service, and a joystick, gamepad or no appearance.
++static bool le_pad_advert(const uint8_t *data, uint8_t len)
++{
++    if (!ad_data_contains_uuid16(len, data, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE)) return false;
++    ad_context_t ad;
++    for (ad_iterator_init(&ad, len, data); ad_iterator_has_more(&ad); ad_iterator_next(&ad))
++        if (ad_iterator_get_data_type(&ad) == BLUETOOTH_DATA_TYPE_APPEARANCE && ad_iterator_get_data_len(&ad) >= 2) {
++            uint16_t a = little_endian_read_16(ad_iterator_get_data(&ad), 0);
++            return a == 0x03C0 || a == 0x03C3 || a == 0x03C4;  // HID, joystick, gamepad
++        }
++    return true;
++}
++
++static void le_advert(const uint8_t *packet)
++{
++    if (le.busy) return;
++    uint8_t kind = gap_event_advertising_report_get_advertising_event_type(packet);
++    if (kind == 2 || kind == 3) return;  // not connectable
++    bd_addr_t addr;
++    gap_event_advertising_report_get_address(packet, addr);
++    bd_addr_type_t type = (bd_addr_type_t)gap_event_advertising_report_get_address_type(packet);
++    if (connected_addr(addr) || free_slot() < 0) return;
++    bool stored = le_bond(addr, type) >= 0;
++    if (!stored && (!pair_until || !le_pad_advert(gap_event_advertising_report_get_data(packet),
++                                                  gap_event_advertising_report_get_data_length(packet))))
++        return;
++    gap_stop_scan();
++    le.scanning = false;
++    le.busy = true;
++    le.handle = HCI_CON_HANDLE_INVALID;
++    le.since = now_ms();
++    bd_addr_copy(le.addr, addr);
++    le.addr_type = type;
++    btpad_log("%s: %s LE pad, connecting", bd_addr_to_str(addr), stored ? "paired" : "new");
++    uint8_t st = gap_connect(addr, type);
++    if (st) {
++        btpad_log("LE connect: error %02x", st);
++        le.busy = false;
++    }
++}
++
++static void le_done(void)
++{
++    le.busy = false;
++    le.handle = HCI_CON_HANDLE_INVALID;
++}
++
++static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
++{
++    (void)channel; (void)size;
++    if (type != HCI_EVENT_PACKET || hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META) return;
++    switch (hci_event_gattservice_meta_get_subevent_code(packet)) {
++    case GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED: {
++        uint8_t st = gattservice_subevent_hid_service_connected_get_status(packet);
++        if (!le.busy) break;
++        if (st) {
++            btpad_log("%s: no HID service (%02x), dropped", bd_addr_to_str(le.addr), st);
++            gap_disconnect(le.handle);
++            break;
++        }
++        hci_con_handle_t handle = le.handle;
++        le_done();
++        connected(true, gattservice_subevent_hid_service_connected_get_hids_cid(packet), handle, le.addr);
++        break;
++    }
++    case GATTSERVICE_SUBEVENT_HID_SERVICE_DISCONNECTED: {
++        Conn *c = by_hids_cid(gattservice_subevent_hid_service_disconnected_get_hids_cid(packet));
++        if (!c) break;
++        int slot = (int)(c - conns);
++        btpad_log("player %d disconnected", slot + 1);
++        c->used = false;
++        btpad_absent(slot);
++        break;
++    }
++    case GATTSERVICE_SUBEVENT_HID_REPORT: {
++        Conn *c = by_hids_cid(gattservice_subevent_hid_report_get_hids_cid(packet));
++        if (c) xbox_input((int)(c - conns), c, gattservice_subevent_hid_report_get_report(packet),
++                          gattservice_subevent_hid_report_get_report_len(packet));
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static void le_encrypted(hci_con_handle_t handle)
++{
++    uint16_t cid;
++    uint8_t st = hids_client_connect(handle, gatt_event, HID_PROTOCOL_MODE_REPORT, &cid);
++    if (st) {
++        btpad_log("hids_client_connect: error %02x", st);
++        gap_disconnect(handle);
++    }
++}
++
++static void sm_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
++{
++    (void)channel; (void)size;
++    if (type != HCI_EVENT_PACKET) return;
++    switch (hci_event_packet_get_type(packet)) {
++    case SM_EVENT_JUST_WORKS_REQUEST:
++        sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
++        break;
++    case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
++        sm_numeric_comparison_confirm(sm_event_numeric_comparison_request_get_handle(packet));
++        break;
++    case SM_EVENT_PAIRING_COMPLETE: {
++        hci_con_handle_t h = sm_event_pairing_complete_get_handle(packet);
++        if (!le.busy || h != le.handle) break;
++        uint8_t st = sm_event_pairing_complete_get_status(packet);
++        if (st) {
++            btpad_log("%s: pairing failed (%02x, reason %02x)", bd_addr_to_str(le.addr), st,
++                      sm_event_pairing_complete_get_reason(packet));
++            gap_disconnect(h);
++            break;
++        }
++        btpad_log("%s: paired", bd_addr_to_str(le.addr));
++        update_bonds();
++        le_encrypted(h);
++        break;
++    }
++    case SM_EVENT_REENCRYPTION_COMPLETE: {
++        hci_con_handle_t h = sm_event_reencryption_complete_get_handle(packet);
++        if (!le.busy || h != le.handle) break;
++        uint8_t st = sm_event_reencryption_complete_get_status(packet);
++        if (st == ERROR_CODE_PIN_OR_KEY_MISSING) {
++            // the pad was paired with something else since: ours is useless
++            btpad_log("%s: forgot us, pairing dropped (pair it again)", bd_addr_to_str(le.addr));
++            gap_delete_bonding(le.addr_type, le.addr);
++            update_bonds();
++            gap_disconnect(h);
++        } else if (st) {
++            btpad_log("%s: encryption failed (%02x)", bd_addr_to_str(le.addr), st);
++            gap_disconnect(h);
++        } else {
++            le_encrypted(h);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
++{
++    (void)channel; (void)size;
++    if (type != HCI_EVENT_PACKET) return;
++    bd_addr_t addr;
++    switch (hci_event_packet_get_type(packet)) {
++    case BTSTACK_EVENT_STATE:
++        if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
++            btpad_set_state(BTPAD_STATE_RADIO, 0);
++            gap_local_bd_addr(addr);
++            btpad_log("radio up, %s, %d pads stored", bd_addr_to_str(addr), count_bonds());
++            /* Paired pads page us (PS) for a few seconds only: listen 40 ms of
++             * every 80 (default 11 ms of 1.28 s), interlaced (both halves of
++             * the paging train in one interval). Reconnects took 1.5-15 s and
++             * sometimes missed. Set here, once up: BTstack's power-on resets
++             * its pending GAP tasks, so set before hci_power_control they
++             * were dropped (seen in the HCI dump, 2026-12-16). */
++            gap_set_page_scan_activity(0x0080, 0x0040);
++            gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
++            /* LE links: initiate at full scan, 7.5-15 ms interval, no slave
++             * latency, 2 s supervision timeout. */
++            gap_set_connection_parameters(0x0030, 0x0030, 6, 12, 0, 200, 0, 0);
++            update_bonds();
++            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
++            pairing(true);
++        }
++        break;
++    case GAP_EVENT_INQUIRY_RESULT: {
++        uint32_t cod = gap_event_inquiry_result_get_class_of_device(packet);
++        gap_event_inquiry_result_get_bd_addr(packet, addr);
++        // major class peripheral (5), minor joystick (1) or gamepad (2)
++        uint32_t minor = (cod >> 2) & 0x0F;
++        if (((cod >> 8) & 0x1F) != 0x05 || (minor != 1 && minor != 2)) break;
++        for (int i = 0; i < BTPAD_PADS; i++)
++            if (conns[i].used && !bd_addr_cmp(conns[i].addr, addr)) return;
++        if (connecting) break;
++        btpad_log("found pad %s (class %06lx), connecting", bd_addr_to_str(addr), (unsigned long)cod);
++        gap_inquiry_stop();
++        uint16_t cid;
++        connecting = true;
++        uint8_t st = hid_host_connect(addr, HID_PROTOCOL_MODE_REPORT, &cid);
++        if (st) {
++            btpad_log("connect: error %02x", st);
++            connecting = false;
++        }
++        break;
++    }
++    case GAP_EVENT_ADVERTISING_REPORT:
++        le_advert(packet);
++        break;
++    case HCI_EVENT_META_GAP:
++        if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE || !le.busy) break;
++        if (gap_subevent_le_connection_complete_get_status(packet)) {
++            btpad_log("%s: LE link failed (%02x)", bd_addr_to_str(le.addr),
++                      gap_subevent_le_connection_complete_get_status(packet));
++            le_done();
++            break;
++        }
++        le.handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
++        btpad_log("%s: LE link up (every %d.%02d ms)", bd_addr_to_str(le.addr),
++                  gap_subevent_le_connection_complete_get_conn_interval(packet) * 125 / 100,
++                  gap_subevent_le_connection_complete_get_conn_interval(packet) * 125 % 100);
++        sm_request_pairing(le.handle);  // stored: encrypts with its keys; new: pairs
++        break;
++    case GAP_EVENT_INQUIRY_COMPLETE:
++        inquiry_on = false;
++        look();
++        break;
++    case HCI_EVENT_USER_CONFIRMATION_REQUEST:
++        break;  // just works: BTstack accepts (auto-accept is on)
++    /* A paired pad reconnects by paging us (PS button). These say how far
++     * that gets below the HID layer: request, link key, authentication,
++     * encryption, role switch, and why a link went down. */
++    case HCI_EVENT_CONNECTION_REQUEST:
++        hci_event_connection_request_get_bd_addr(packet, addr);
++        btpad_log("%s: pages us (class %06lx, link %d)", bd_addr_to_str(addr),
++                  (unsigned long)hci_event_connection_request_get_class_of_device(packet),
++                  hci_event_connection_request_get_link_type(packet));
++        break;
++    case HCI_EVENT_CONNECTION_COMPLETE:
++        hci_event_connection_complete_get_bd_addr(packet, addr);
++        if (!hci_event_connection_complete_get_status(packet))
++            for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
++                if (!links[i].used) {
++                    links[i].used = true;
++                    bd_addr_copy(links[i].addr, addr);
++                    links[i].handle = hci_event_connection_complete_get_connection_handle(packet);
++                    break;
++                }
++        btpad_log("%s: link %s (%02x)", bd_addr_to_str(addr),
++                  hci_event_connection_complete_get_status(packet) ? "failed" : "up",
++                  hci_event_connection_complete_get_status(packet));
++        break;
++    case HCI_EVENT_LINK_KEY_REQUEST: {
++        link_key_t key;
++        link_key_type_t kt;
++        hci_event_link_key_request_get_bd_addr(packet, addr);
++        btpad_log("%s: asks for its link key, %s", bd_addr_to_str(addr),
++                  gap_get_link_key_for_bd_addr(addr, key, &kt) ? "stored" : "none stored");
++        break;
++    }
++    case HCI_EVENT_AUTHENTICATION_COMPLETE:
++        if (hci_event_authentication_complete_get_status(packet))
++            btpad_log("authentication failed (%02x)", hci_event_authentication_complete_get_status(packet));
++        break;
++    case HCI_EVENT_ENCRYPTION_CHANGE:
++        if (hci_event_encryption_change_get_status(packet))
++            btpad_log("encryption failed (%02x)", hci_event_encryption_change_get_status(packet));
++        break;
++    case HCI_EVENT_ROLE_CHANGE:
++        hci_event_role_change_get_bd_addr(packet, addr);
++        btpad_log("%s: role switch %s (%02x), we are %s", bd_addr_to_str(addr),
++                  hci_event_role_change_get_status(packet) ? "refused" : "done",
++                  hci_event_role_change_get_status(packet),
++                  hci_event_role_change_get_role(packet) ? "slave" : "master");
++        break;
++    case HCI_EVENT_DISCONNECTION_COMPLETE:
++        for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
++            if (links[i].used && links[i].handle == hci_event_disconnection_complete_get_connection_handle(packet))
++                links[i].used = false;
++        if (le.busy && le.handle == hci_event_disconnection_complete_get_connection_handle(packet)) le_done();
++        btpad_log("link down, reason %02x", hci_event_disconnection_complete_get_reason(packet));
++        break;
++    case HCI_EVENT_HID_META:
++        switch (hci_event_hid_meta_get_subevent_code(packet)) {
++        case HID_SUBEVENT_INCOMING_CONNECTION: {
++            uint16_t cid = hid_subevent_incoming_connection_get_hid_cid(packet);
++            hid_subevent_incoming_connection_get_address(packet, addr);
++            link_key_t key;
++            link_key_type_t kt;
++            if (!pair_until && !gap_get_link_key_for_bd_addr(addr, key, &kt)) {
++                btpad_log("%s: not paired, declined (open pairing first)", bd_addr_to_str(addr));
++                hid_host_decline_connection(cid);
++            } else if (free_slot() < 0) {
++                btpad_log("%s: four pads connected, declined", bd_addr_to_str(addr));
++                hid_host_decline_connection(cid);
++            } else {
++                btpad_log("%s: HID connection, accepted", bd_addr_to_str(addr));
++                hid_host_accept_connection(cid, HID_PROTOCOL_MODE_REPORT);
++            }
++            break;
++        }
++        case HID_SUBEVENT_CONNECTION_OPENED: {
++            uint8_t st = hid_subevent_connection_opened_get_status(packet);
++            connecting = false;
++            hid_subevent_connection_opened_get_bd_addr(packet, addr);
++            if (st) {
++                btpad_log("%s: connection failed, %02x", bd_addr_to_str(addr), st);
++                look();
++                break;
++            }
++            connected(false, hid_subevent_connection_opened_get_hid_cid(packet), HCI_CON_HANDLE_INVALID, addr);
++            look();  // more pads
++            break;
++        }
++        case HID_SUBEVENT_CONNECTION_CLOSED: {
++            Conn *c = by_cid(hid_subevent_connection_closed_get_hid_cid(packet));
++            if (!c) break;
++            int slot = (int)(c - conns);
++            btpad_log("player %d disconnected", slot + 1);
++            c->used = false;
++            btpad_absent(slot);
++            break;
++        }
++        case HID_SUBEVENT_REPORT: {
++            Conn *c = by_cid(hid_subevent_report_get_hid_cid(packet));
++            if (c) ds5_input((int)(c - conns), c, hid_subevent_report_get_report(packet), hid_subevent_report_get_report_len(packet));
++            break;
++        }
++        case HID_SUBEVENT_GET_REPORT_RESPONSE: {
++            Conn *c = by_cid(hid_subevent_get_report_response_get_hid_cid(packet));
++            if (c) btpad_log("player %d: full reports asked for", (int)(c - conns) + 1);
++            break;
++        }
++        default:
++            break;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++bool bthost_start(void)
++{
++    /* The radio's SPI takes the first free PIO state machine. ws2812 (PIO1
++     * SM 0-1, one per strip) and serirq (PIO1 SM 2) use theirs without
++     * claiming them: claim them here so the radio gets SM 3. (PIO0 is LPC's,
++     * claimed.) */
++    for (uint sm = 0; sm < 3; sm++)
++        if (!pio_sm_is_claimed(pio1, sm)) pio_sm_claim(pio1, sm);
++    if (cyw43_arch_init()) {
++        btpad_log("cyw43_arch_init failed");
++        return false;
++    }
++    l2cap_init();
++    /* A paired DualSense reconnecting (PS) opens SDP before HID; with no SDP
++     * server it is refused (PSM not supported) and hangs up (2026-12-16). */
++    sdp_init();
++    hid_host_init(hid_descriptors, sizeof hid_descriptors);
++    hid_host_register_packet_handler(hci_event);
++    /* LE: SM pairs (just works, Secure Connections if the pad has them) and
++     * stores the keys; hids_client reads the pad's HID service. Our own GATT
++     * server holds just the name, for a pad that reads it (phones answer). */
++    sm_init();
++    sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
++    sm_set_authentication_requirements(SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING);
++    sm_cb.callback = sm_event;
++    sm_add_event_handler(&sm_cb);
++    gatt_client_init();
++    hids_client_init(hids_descriptors, sizeof hids_descriptors);
++    static const char name[] = "Xbox Modxo";
++    att_db_util_init();
++    att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS);
++    att_db_util_add_characteristic_uuid16(ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME, ATT_PROPERTY_READ,
++                                          ATT_SECURITY_NONE, ATT_SECURITY_NONE, (uint8_t *)name, sizeof name - 1);
++    att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE);
++    att_server_init(att_db_util_get_address(), NULL, NULL);
++    gap_set_local_name("Xbox Modxo 00:00:00:00:00:00");
++    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_SNIFF_MODE | LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
++    /* Incoming (a paired pad pressing PS): stay slave. Asking the DualSense
++     * for master made it accept the switch and then hang up (0x13, 2026-12-16). */
++    hci_set_master_slave_policy(HCI_ROLE_SLAVE);
++    gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
++    gap_ssp_set_auto_accept(1);
++    gap_set_bondable_mode(1);
++    gap_set_security_level(LEVEL_2);
++    gap_connectable_control(1);   // paired pads page us
++    gap_discoverable_control(0);  // pads are found by inquiry, they do not look for us
++    hci_cb.callback = hci_event;
++    hci_add_event_handler(&hci_cb);
++#ifdef BTPAD_HCI_DUMP
++    hci_dump_init(hci_dump_embedded_stdout_get_instance());
++#endif
++    hci_power_control(HCI_POWER_ON);
++    return true;
++}
++
++void bthost_set_idle(int minutes)
++{
++    sleep_idle_ms = (uint32_t)minutes * 60 * 1000;
++    if (minutes) btpad_log("pads turn off after %d min untouched", minutes);
++    else btpad_log("pads never turn off by themselves");
++}
++
++void bthost_command(uint8_t command)
++{
++    switch (command) {
++    case BTPAD_CMD_PAIR: pairing(true); break;
++    case BTPAD_CMD_PAIR_STOP: pairing(false); break;
++    case BTPAD_CMD_FORGET_ALL:
++        for (int i = 0; i < BTPAD_PADS; i++)
++            if (conns[i].used) {
++                if (conns[i].le) gap_disconnect(conns[i].handle);
++                else hid_host_disconnect(conns[i].cid);
++            }
++        if (le.busy && le.handle != HCI_CON_HANDLE_INVALID) gap_disconnect(le.handle);
++        gap_delete_all_link_keys();
++        for (int i = 0; i < le_device_db_max_count(); i++) {
++            int t;
++            bd_addr_t a;
++            sm_key_t irk;
++            le_device_db_info(i, &t, a, irk);
++            if (t != BD_ADDR_TYPE_UNKNOWN) gap_delete_bonding((bd_addr_type_t)t, a);
++        }
++        update_bonds();
++        btpad_log("forgot every pad");
++        break;
++    default:
++        btpad_log("command %02x unknown", command);
++    }
++}
++
++void bthost_poll(void)
++{
++    cyw43_arch_poll();
++    uint32_t now = now_ms();
++    if (pair_until && (int32_t)(pair_until - now) <= 0) pairing(false);
++    for (int i = 0; i < BTPAD_PADS; i++) {
++        Conn *c = &conns[i];
++        if (!c->used) continue;
++        if (sleep_idle_ms && now - c->active_ms > sleep_idle_ms) {
++            c->active_ms = now;  // once; the link goes down next
++            turn_off(i, c, "idle");
++            continue;
++        }
++        if (c->le) {
++            uint8_t left, right;
++            if (btpad_rumble_take(i, &left, &right)) {
++                c->want = true;
++                c->want_left = left;
++                c->want_right = right;
++            }
++            if (c->want && now - c->last_out_ms >= 10 && xbox_rumble(c, c->want_left, c->want_right)) {
++                c->want = false;
++                c->last_out_ms = now;
++            }
++            continue;
++        }
++        if (!c->full_reports) {
++            // feature report 5 (calibration) switches it to report 0x31; refused while BTstack still reads its descriptor
++            if (c->asks < 8 && (!c->asks || now - c->asked_ms > 500)) {  // (500 ms between asks)
++                uint8_t st = hid_host_send_get_report(c->cid, HID_REPORT_TYPE_FEATURE, 0x05);
++                if (!st) { c->asks++; c->asked_ms = now; }
++            }
++            continue;
++        }
++        if (now - c->last_out_ms < 10) continue;  // one output in flight at a time, roughly
++        uint8_t left, right;
++        if (c->setup < 2) {
++            ds5_output(i, c, c->setup + 1, 0, 0);
++            if (++c->setup == 2) btpad_log("player %d: lights set (after %d feature report asks)", i + 1, c->asks);
++        }
++        else if (btpad_rumble_take(i, &left, &right)) ds5_output(i, c, 0, right, left);
++    }
++    // LE: a connect attempt or a setup that hangs is given up; scanning follows the state
++    if (le.busy && le.handle == HCI_CON_HANDLE_INVALID && now - le.since > LE_CONNECT_MS) {
++        btpad_log("%s: no answer, LE connect given up", bd_addr_to_str(le.addr));
++        le.since = now;
++        gap_connect_cancel();  // its LE connection complete (status 02) ends it
++    } else if (le.busy && le.handle != HCI_CON_HANDLE_INVALID && now - le.since > LE_SETUP_MS) {
++        btpad_log("%s: LE setup took too long, dropped", bd_addr_to_str(le.addr));
++        le.since = now;
++        gap_disconnect(le.handle);
++    }
++    if (hci_get_state() == HCI_STATE_WORKING) le_look();
++    // LED: blinks while pairing, on otherwise
++    static bool led = true;
++    bool want = pair_until ? (now / 250) & 1 : true;
++    if (want != led) { led = want; cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led); }
++    cyw43_arch_wait_for_work_until(make_timeout_time_ms(1));
++}
+diff --git a/modxo_modules/btpad/btpad.c b/modxo_modules/btpad/btpad.c
+new file mode 100644
+index 0000000..8b1e054
+--- /dev/null
++++ b/modxo_modules/btpad/btpad.c
+@@ -0,0 +1,414 @@
++/* btpad: the LPC mailbox (core 1) and core 0's loop. See btpad.h. */
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <pico.h>
++#include <pico/time.h>
++#include <hardware/sync.h>
++#include <hardware/watchdog.h>
++#include <hardware/structs/vreg_and_chip_reset.h>
++#include <hardware/structs/syscfg.h>
++#include <hardware/timer.h>
++#include <hardware/irq.h>
++#include <pico/platform.h>
++#include <modxo.h>
++#include <modxo/lpc_interface.h>
++#include "btpad.h"
++
++/* A pad's snapshot: seq is odd while core 0 writes it. Core 1 counts what it
++ * has latched in latched[], so "changed" needs no write from core 1 here. */
++typedef struct {
++    volatile uint32_t seq;
++    uint8_t snap[BTPAD_SNAPSHOT];
++} Slot;
++static Slot slots[BTPAD_PADS];
++static uint32_t latched[BTPAD_PADS];               // core 1
++static uint8_t latch_buf[BTPAD_SNAPSHOT];          // core 1
++static uint8_t latch_pos = BTPAD_SNAPSHOT;         // core 1
++
++// Rumble, written by core 1: (seq << 16) | (left << 8) | right, one store.
++static volatile uint32_t rumble[BTPAD_PADS];
++static uint8_t rumble_pad, rumble_left;            // core 1
++static uint16_t rumble_seq[BTPAD_PADS];            // core 1
++static uint32_t rumble_taken[BTPAD_PADS];          // core 0
++
++// Commands, core 1 to core 0; log text, core 0 to core 1.
++static volatile uint8_t cmd_ring[8];
++static volatile uint8_t cmd_head, cmd_tail;
++static volatile uint8_t log_ring[1024];
++static volatile uint16_t log_head, log_tail;
++
++static volatile uint8_t state;                     // BTPAD_STATE_*, written by core 0
++static bool fake;
++
++void btpad_publish(int pad, const uint8_t snapshot[BTPAD_SNAPSHOT])
++{
++    Slot *s = &slots[pad];
++    if (!memcmp(s->snap, snapshot, BTPAD_SNAPSHOT)) return;
++    s->seq++;
++    __dmb();
++    memcpy(s->snap, snapshot, BTPAD_SNAPSHOT);
++    __dmb();
++    s->seq++;
++}
++
++void btpad_absent(int pad)
++{
++    static const uint8_t none[BTPAD_SNAPSHOT];
++    btpad_publish(pad, none);
++}
++
++bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right)
++{
++    uint32_t r = rumble[pad];
++    if ((r >> 16) == (rumble_taken[pad] >> 16)) return false;
++    rumble_taken[pad] = r;
++    *left = (uint8_t)(r >> 8);
++    *right = (uint8_t)r;
++    return true;
++}
++
++void btpad_set_state(uint8_t set, uint8_t clear)
++{
++    state = (state & ~clear) | set;
++}
++
++void btpad_set_bonds(int bonds)
++{
++    if (bonds > 15) bonds = 15;
++    state = (state & 0x0F) | (uint8_t)(bonds << 4);
++}
++
++bool btpad_fake_on(void)
++{
++    return fake;
++}
++
++void btpad_log(const char *format, ...)
++{
++    char line[112];
++    va_list ap;
++    va_start(ap, format);
++    // time since the Pico started, for how long each step of a connection takes
++    uint32_t ms = to_ms_since_boot(get_absolute_time());
++    int t = snprintf(line, sizeof line, "%lu.%03lu ", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
++    int n = t + vsnprintf(line + t, sizeof line - 1 - t, format, ap);
++    va_end(ap);
++    if (n < 0) return;
++    if (n > (int)sizeof line - 2) n = sizeof line - 2;
++    line[n++] = '\n';
++    line[n] = 0;
++    printf("btpad: %s", line);
++    for (int i = 0; i < n; i++) {
++        uint16_t next = (log_head + 1) % sizeof log_ring;
++        if (next == log_tail) break;  // full: the rest is lost
++        log_ring[log_head] = (uint8_t)line[i];
++        log_head = next;
++    }
++}
++
++// --- core 1: the ports ---
++
++/* Core 1 never waits for core 0: an LPC read it holds open holds the Xbox
++ * CPU in its in/out instruction (a 3 s core-0 hang froze the Xbox this way,
++ * 2026-12-16). A snapshot core 0 is writing right now is not waited for: the
++ * last whole one is latched instead, and the pad stays "changed" so the
++ * plugin takes the new one at its next poll. */
++static uint8_t whole[BTPAD_PADS][BTPAD_SNAPSHOT];  // core 1: last whole snapshot per pad
++
++static void latch(int pad)
++{
++    Slot *s = &slots[pad];
++    uint32_t seq = s->seq;
++    if (!(seq & 1)) {
++        __dmb();
++        memcpy(latch_buf, s->snap, BTPAD_SNAPSHOT);
++        __dmb();
++        if (s->seq == seq) {
++            memcpy(whole[pad], latch_buf, BTPAD_SNAPSHOT);
++            latched[pad] = seq;
++            latch_pos = 0;
++            return;
++        }
++    }
++    memcpy(latch_buf, whole[pad], BTPAD_SNAPSHOT);  // latched[] unchanged: still "changed"
++    latch_pos = 0;
++}
++
++static void port_read(uint16_t address, uint8_t *data)
++{
++    switch (address) {
++    case BTPAD_VERSION: *data = BTPAD_API_VERSION; break;
++    case BTPAD_CHANGED: {
++        uint8_t v = 0;
++        for (int i = 0; i < BTPAD_PADS; i++) {
++            if (slots[i].seq != latched[i]) v |= 1 << i;
++            if (slots[i].snap[0] & BTPAD_FLAG_PRESENT) v |= 0x10 << i;
++        }
++        *data = v;
++        break;
++    }
++    case BTPAD_DATA: *data = latch_pos < BTPAD_SNAPSHOT ? latch_buf[latch_pos++] : 0; break;
++    case BTPAD_STATE: *data = state; break;
++    case BTPAD_LOG:
++        if (log_tail == log_head) { *data = 0; break; }
++        *data = log_ring[log_tail];
++        log_tail = (log_tail + 1) % sizeof log_ring;
++        break;
++    default: *data = 0xFF; break;
++    }
++}
++
++static void port_write(uint16_t address, uint8_t *data)
++{
++    uint8_t v = *data;
++    switch (address) {
++    case BTPAD_LATCH: if (v < BTPAD_PADS) latch(v); break;
++    case BTPAD_RUMBLE_PAD: rumble_pad = v & (BTPAD_PADS - 1); break;
++    case BTPAD_RUMBLE_LEFT: rumble_left = v; break;
++    case BTPAD_RUMBLE_RIGHT: {
++        uint16_t seq = ++rumble_seq[rumble_pad];
++        rumble[rumble_pad] = ((uint32_t)seq << 16) | ((uint32_t)rumble_left << 8) | v;
++        break;
++    }
++    case BTPAD_STATE: {
++        uint8_t next = (cmd_head + 1) % sizeof cmd_ring;
++        if (next != cmd_tail) { cmd_ring[cmd_head] = v; cmd_head = next; }
++        break;
++    }
++    }
++}
++
++// --- core 0 ---
++
++/* Test mode: pad 0 walks the d-pad, presses A every other second and turns
++ * the left stick in a square, so the whole path to the title can be checked
++ * without a radio. */
++static void fake_tick(void)
++{
++    static uint32_t last;
++    uint32_t now = to_ms_since_boot(get_absolute_time());
++    if (now - last < 4) return;
++    last = now;
++    uint8_t s[BTPAD_SNAPSHOT] = { BTPAD_FLAG_PRESENT };
++    static const uint8_t dpad[4] = { 0x01, 0x08, 0x02, 0x04 };  // up, right, down, left
++    s[1] = dpad[(now / 500) & 3];
++    s[3] = (now / 1000) & 1 ? 0xFF : 0;  // A
++    uint32_t t = now % 2000;               // the left stick around a square
++    int16_t x, y;
++    int16_t ramp = (int16_t)((int32_t)(t % 500) * 65534 / 500 - 32767);
++    switch (t / 500) {
++    case 0: x = ramp; y = 32767; break;
++    case 1: x = 32767; y = (int16_t)-ramp; break;
++    case 2: x = (int16_t)-ramp; y = -32767; break;
++    default: x = -32767; y = ramp; break;
++    }
++    s[11] = (uint8_t)x; s[12] = (uint8_t)(x >> 8);
++    s[13] = (uint8_t)y; s[14] = (uint8_t)(y >> 8);
++    btpad_publish(0, s);
++}
++
++static void command(uint8_t c)
++{
++    if ((c & 0xC0) == BTPAD_CMD_IDLE) {  // a setting: taken before the radio is up too
++        bthost_set_idle(c & 0x3F);
++        return;
++    }
++    switch (c) {
++    case BTPAD_CMD_FAKE_ON:
++        fake = true;
++        btpad_set_state(BTPAD_STATE_FAKE, 0);
++        btpad_log("fake pad on");
++        break;
++    case BTPAD_CMD_FAKE_OFF:
++        if (fake) btpad_absent(0);
++        fake = false;
++        btpad_set_state(0, BTPAD_STATE_FAKE);
++        btpad_log("fake pad off");
++        break;
++    default:
++        if (state & BTPAD_STATE_RADIO) bthost_command(c);
++        else btpad_log("command %02x: no radio", c);
++    }
++}
++
++/* A fault on either core (a panic or failed assert ends in one too: BKPT
++ * with no debugger) is noted in watchdog scratch 0-3, which survive the
++ * reset, and the Pico is reset. A core left dead stops serving its half of
++ * Modxo: a dead core 0 misses the Xbox's power line, so Modxo would keep the
++ * last launched bank instead of going back to the bootloader at power-on. */
++#define FAULT_MAGIC 0xB7FA0170u
++/* Set while core 0 runs the radio under the watchdog; cleared by a normal
++ * shutdown. Still set at the next start: the watchdog fired, core 0 hung. */
++#define ARMED_MAGIC 0xB7A40ED0u
++#define WATCHDOG_MS 3000
++/* Written by the shutdown handler (Xbox off): at the next start it says the
++ * reset that came before was Modxo's ordinary one. */
++#define OFF_MAGIC 0xB70FF000u
++#define RADIO_DELAY_US (5 * 1000 * 1000)
++#define HANG_MS 2000
++static int hang_alarm = -1;
++
++static void hang_arm(void)
++{
++    if (hang_alarm < 0) {
++        hang_alarm = hardware_alarm_claim_unused(false);
++        if (hang_alarm < 0) return;
++        timer_hw->inte |= 1u << hang_alarm;
++        syscfg_hw->proc0_nmi_mask = 1u << (TIMER_IRQ_0 + hang_alarm);
++    }
++    timer_hw->alarm[hang_alarm] = timer_hw->timerawl + HANG_MS * 1000;
++}
++
++static void hang_disarm(void)
++{
++    if (hang_alarm < 0) return;
++    syscfg_hw->proc0_nmi_mask = 0;
++    timer_hw->armed = 1u << hang_alarm;
++    timer_hw->intr = 1u << hang_alarm;
++}
++static volatile bool dog;
++
++void __attribute__((used)) btpad_fault(uint32_t *frame, uint32_t exc_return)
++{
++    watchdog_hw->scratch[0] = FAULT_MAGIC;
++    watchdog_hw->scratch[1] = frame[6];  // pc
++    watchdog_hw->scratch[2] = frame[5];  // lr
++    uint32_t ipsr;
++    __asm volatile("mrs %0, ipsr" : "=r"(ipsr));
++    (void)exc_return;
++    watchdog_hw->scratch[3] = get_core_num() | (ipsr & 0x3F) << 8;  // exception: 2 NMI (hang), 3 hard fault| (exc_return & 0xFF) << 8;
++    watchdog_enable(1, false);
++    for (;;) ;
++}
++
++// the vector name once the SDK's CMSIS renames the exceptions (isr_hardfault)
++void __attribute__((naked, used)) HardFault_Handler(void)
++{
++    __asm volatile(
++        "movs r0, #4\n"
++        "mov r1, lr\n"
++        "tst r0, r1\n"
++        "beq 1f\n"
++        "mrs r0, psp\n"
++        "b 2f\n"
++        "1: mrs r0, msp\n"
++        "2: ldr r2, =btpad_fault\n"
++        "bx r2\n");
++}
++
++/* Core 0's hang catcher: each pass of btpad_core0 pushes a timer alarm
++ * HANG_MS ahead; the alarm's interrupt is core 0's NMI, which gets in even
++ * with interrupts off or inside another handler. If core 0 stops coming
++ * round, the NMI notes where it was (as a fault, exception 2) and resets the
++ * Pico, before the watchdog would (which only says that it hung). */
++void __attribute__((naked, used)) NMI_Handler(void)
++{
++    __asm volatile(
++        "movs r0, #4\n"
++        "mov r1, lr\n"
++        "tst r0, r1\n"
++        "beq 1f\n"
++        "mrs r0, psp\n"
++        "b 2f\n"
++        "1: mrs r0, msp\n"
++        "2: ldr r2, =btpad_fault\n"
++        "bx r2\n");
++}
++
++static void note_fault(void)
++{
++    /* Why the Pico started: power (POR), RUN pin, or the watchdog (Modxo's
++     * own reset at Xbox off, a fault, or a hang), and what scratch 0 held. */
++    uint32_t chip = vreg_and_chip_reset_hw->chip_reset, why = watchdog_hw->reason, s0 = watchdog_hw->scratch[0];
++    btpad_log("pico start: chip_reset %05lx, watchdog reason %lx, scratch0 %08lx%s", (unsigned long)chip,
++              (unsigned long)why, (unsigned long)s0, s0 == OFF_MAGIC ? " (after an Xbox off)" : "");
++    if (s0 == OFF_MAGIC) watchdog_hw->scratch[0] = 0;
++    if (watchdog_hw->scratch[0] == ARMED_MAGIC) {
++        btpad_log("previous run hung: core 0 missed the %d ms watchdog", WATCHDOG_MS);
++        watchdog_hw->scratch[0] = 0;
++        return;
++    }
++    if (watchdog_hw->scratch[0] != FAULT_MAGIC) return;
++    uint32_t info = watchdog_hw->scratch[3];
++    btpad_log("previous run %s: core %lu, pc %08lx, lr %08lx (exception %lu)", (info >> 8) == 2 ? "hung" : "crashed", (unsigned long)(info & 0xFF),
++              (unsigned long)watchdog_hw->scratch[1], (unsigned long)watchdog_hw->scratch[2], (unsigned long)(info >> 8));
++    watchdog_hw->scratch[0] = 0;
++}
++
++void btpad_core0(bool xbox_active)
++{
++    /* The Pico is powered while the Xbox is off (5VSB; on a 1.6 the only 5 V
++     * rail), and Modxo resets it when the Xbox goes off, so every Xbox
++     * power-on is a fresh start: radio up, pairing window open. Except with
++     * a terminal on its USB serial, when Modxo skips that reset: the radio
++     * then stays up (still serviced, at 133 MHz the SPI is just slower) and
++     * each power-on opens the pairing window again. */
++    static bool started, radio, was_active;
++    bool powered_on = xbox_active && !was_active;
++    was_active = xbox_active;
++    if (!started) {
++        /* Not with the Xbox's boot: starting the radio streams its firmware
++         * (~230 KB) out of the flash core 1 serves the BIOS from, the XIP
++         * cache thrashes and the BIOS reads come too slowly; a 1.6 then
++         * boots its own BIOS. With the radio already up (no Pico reset) it
++         * booted fine every time. So the radio starts once the BIOS is read. */
++        static uint64_t on_since;
++        if (!xbox_active) {
++            on_since = 0;
++            __wfi();
++            return;
++        }
++        if (!on_since) on_since = time_us_64();
++        if (time_us_64() - on_since < RADIO_DELAY_US) {
++            sleep_ms(10);
++            return;
++        }
++        // 266 MHz from here (until the Xbox goes off)
++        started = true;
++        note_fault();
++        btpad_log("btpad %d, starting the radio", BTPAD_API_VERSION);
++        radio = bthost_start();
++        if (!radio) btpad_set_state(BTPAD_STATE_FAILED, 0);
++    } else if (powered_on) {
++        btpad_log("Xbox on again with no Pico reset since it went off");
++        if (radio) bthost_command(BTPAD_CMD_PAIR);
++    }
++    if (!dog) {
++        // from here core 0 must come round every few seconds, or the Pico resets
++        watchdog_hw->scratch[0] = ARMED_MAGIC;
++        watchdog_enable(WATCHDOG_MS, true);
++        dog = true;
++    }
++    watchdog_update();
++    hang_arm();
++    while (cmd_tail != cmd_head) {
++        uint8_t c = cmd_ring[cmd_tail];
++        cmd_tail = (cmd_tail + 1) % sizeof cmd_ring;
++        command(c);
++    }
++    if (fake) fake_tick();
++    if (radio) bthost_poll();
++    else sleep_us(500);
++}
++
++static void init(void)
++{
++    lpc_interface_add_io_handler(BTPAD_PORT_BASE, 0xFFF0, port_read, port_write);
++}
++
++/* Xbox off: Modxo resets the Pico through the watchdog right after this
++ * (unless a terminal is on its USB serial). Not a hang, so the marker goes;
++ * with a terminal the next pass of btpad_core0 arms the watchdog again. */
++static void shutdown(void)
++{
++    hang_disarm();
++    watchdog_disable();
++    watchdog_hw->scratch[0] = OFF_MAGIC;
++    dog = false;
++}
++
++MODXO_TASK btpad_hdlr = {
++    .init = init,
++    .shutdown = shutdown,
++};
+diff --git a/modxo_modules/btpad/btpad.h b/modxo_modules/btpad/btpad.h
+new file mode 100644
+index 0000000..51938dd
+--- /dev/null
++++ b/modxo_modules/btpad/btpad.h
+@@ -0,0 +1,28 @@
++#pragma once
++/* btpad: Bluetooth pads for the Xbox, on a Pico W Modxo.
++ * btpad.c owns the LPC mailbox (btpad_mailbox.h) and the pads' snapshots;
++ * bthost.c runs the radio and BTstack and fills the snapshots.
++ *
++ * Cores: the mailbox's port handlers run on core 1 (the LPC interrupt);
++ * everything else runs on core 0, which stock Modxo leaves idle. Each pad's
++ * snapshot is a seqlock (core 0 writes, core 1 copies), and every other
++ * value crossing cores has one writer. */
++#include <stdbool.h>
++#include <stdint.h>
++#include <btpad_mailbox.h>
++
++// core 0
++void btpad_core0(bool xbox_active);   // core 0's loop body (sleeps when idle)
++void btpad_publish(int pad, const uint8_t snapshot[BTPAD_SNAPSHOT]);
++void btpad_absent(int pad);
++bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right);  // true: changed since the last take
++void btpad_log(const char *format, ...);  // a line to USB stdio and the mailbox's LOG port
++void btpad_set_state(uint8_t set, uint8_t clear);
++void btpad_set_bonds(int bonds);
++bool btpad_fake_on(void);              // pad 0 belongs to the test pattern
++
++// bthost.c, core 0
++bool bthost_start(void);
++void bthost_poll(void);                // also waits up to a millisecond for radio work
++void bthost_command(uint8_t command);
++void bthost_set_idle(int minutes);  // 0: never
+diff --git a/modxo_modules/btpad/btpad_fw.ld b/modxo_modules/btpad/btpad_fw.ld
+new file mode 100644
+index 0000000..e0f3767
+--- /dev/null
++++ b/modxo_modules/btpad/btpad_fw.ld
+@@ -0,0 +1,11 @@
++/* The radio's firmware in the last 256 KB bank (BTPAD_FLASH_RESERVED), not
++ * in Modxo's own bank (and not copied to RAM). Added to the SDK's linker
++ * script by INSERT. */
++SECTIONS
++{
++    .btpad_fw 0x101C0000 (READONLY) : {
++        KEEP(*(.btpad_fw*))
++        ASSERT(. <= 0x101FE000, "radio firmware runs into the pairing store");
++    }
++}
++INSERT AFTER .flash_end;
+diff --git a/modxo_modules/btpad/btstack_config.h b/modxo_modules/btpad/btstack_config.h
+new file mode 100644
+index 0000000..4de7743
+--- /dev/null
++++ b/modxo_modules/btpad/btstack_config.h
+@@ -0,0 +1,52 @@
++#pragma once
++// BTstack for btpad: Classic HID host (DualSense) and LE HID-over-GATT host
++// (Xbox Series pad), up to four pads, eight stored pairings of each kind.
++#ifndef ENABLE_CLASSIC
++#define ENABLE_CLASSIC
++#endif
++// ENABLE_BLE comes from pico_btstack_ble
++#define ENABLE_LE_CENTRAL
++// (never advertising: this BTstack does not build central-only, hci.c uses a peripheral field)
++#define ENABLE_LE_PERIPHERAL
++#define ENABLE_LE_SECURE_CONNECTIONS
++#define ENABLE_MICRO_ECC_P256
++#define ENABLE_LOG_ERROR
++// #define ENABLE_LOG_INFO
++// Debug only: every HCI packet and BTstack log line on the USB serial (stdio)
++// #define BTPAD_HCI_DUMP
++#define ENABLE_PRINTF_HEXDUMP
++
++#define HCI_OUTGOING_PRE_BUFFER_SIZE 4
++#define HCI_ACL_PAYLOAD_SIZE (1021 + 4)
++#define HCI_ACL_CHUNK_SIZE_ALIGNMENT 4
++#define HCI_HOST_ACL_PACKET_LEN 1021
++#define HCI_HOST_ACL_PACKET_NUM 3
++#define HCI_HOST_SCO_PACKET_LEN 120
++#define HCI_HOST_SCO_PACKET_NUM 3
++#define ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL
++
++#define MAX_NR_HCI_CONNECTIONS 5
++#define MAX_NR_L2CAP_CHANNELS 11
++#define MAX_NR_L2CAP_SERVICES 3
++#define MAX_NR_HID_HOST_CONNECTIONS 4
++#define MAX_NR_SERVICE_RECORD_ITEMS 1
++#define MAX_NR_RFCOMM_MULTIPLEXERS 0
++#define MAX_NR_RFCOMM_SERVICES 0
++#define MAX_NR_RFCOMM_CHANNELS 0
++#define MAX_NR_BNEP_SERVICES 0
++#define MAX_NR_BNEP_CHANNELS 0
++#define MAX_NR_GATT_CLIENTS 4
++#define MAX_NR_HIDS_CLIENTS 4
++#define MAX_NR_WHITELIST_ENTRIES 1
++#define MAX_NR_SM_LOOKUP_ENTRIES 3
++#define MAX_ATT_DB_SIZE 64   // our own tiny GATT server: Generic Access, Generic Attribute
++#define MAX_NR_BTSTACK_LINK_KEY_DB_MEMORY_ENTRIES 0
++#define MAX_ATTRIBUTE_VALUE_SIZE 512
++
++#define NVM_NUM_LINK_KEYS 8
++#define NVM_NUM_DEVICE_DB_ENTRIES 8  // LE pairings (in the same flash as the link keys)
++
++#define HAVE_EMBEDDED_TIME_MS
++#define HAVE_ASSERT
++#define HCI_RESET_RESEND_TIMEOUT_MS 1000
++#define ENABLE_SOFTWARE_AES128
+diff --git a/modxo_modules/flashrom/CMakeLists.txt b/modxo_modules/flashrom/CMakeLists.txt
+index b283d05..07cfcb2 100644
+--- a/modxo_modules/flashrom/CMakeLists.txt
++++ b/modxo_modules/flashrom/CMakeLists.txt
+@@ -3,3 +3,6 @@ add_library(flashrom STATIC ${CMAKE_CURRENT_LIST_DIR}/flashrom.c)
+ target_include_directories(flashrom PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+ target_include_directories(flashrom PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include  ${CMAKE_CURRENT_LIST_DIR}../lpc_mem_read/include)
+ target_link_libraries(flashrom PUBLIC modxo lpc_mapper)
++if(MODXO_BT)
++    target_include_directories(flashrom PRIVATE ${CMAKE_SOURCE_DIR}/../..)  # btpad_mailbox.h
++endif()
+diff --git a/modxo_modules/flashrom/flashrom.c b/modxo_modules/flashrom/flashrom.c
+index 893de62..d600ee6 100644
+--- a/modxo_modules/flashrom/flashrom.c
++++ b/modxo_modules/flashrom/flashrom.c
+@@ -34,6 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <modxo.h>
+ 
+ #include <flashrom.h>
++#if MODXO_BT
++#include <btpad_mailbox.h>
++#endif
+ #include <hardware/sync.h>
+ #include <hardware/flash.h>
+ 
+@@ -181,6 +184,9 @@ static void program_sector(uint8_t sector_number)
+     uint32_t bank_size = 1 << (18 + size);
+     uint8_t bank_number = mmc_register & 0x3F;
+     flash_offset = bank_size * bank_number + sector_number * FLASH_WRITE_PAGE_SIZE;
++#if MODXO_BT
++    if (flash_offset >= BTPAD_FLASH_RESERVED) { restore_interrupts(ints); return; } // the radio firmware and pairings
++#endif
+     flash_range_program(flash_offset, flash_write_buffer, FLASH_WRITE_PAGE_SIZE);
+     restore_interrupts(ints); // Add this
+     reset_flash_speed();
+@@ -194,6 +200,9 @@ static void erase_sector(uint8_t sector_number)
+     uint32_t bank_size = 1 << (18 + size);
+     uint8_t bank_number = mmc_register & 0x3F;
+     flash_offset = bank_size * bank_number + sector_number * FLASH_WRITE_PAGE_SIZE;
++#if MODXO_BT
++    if (flash_offset >= BTPAD_FLASH_RESERVED) { restore_interrupts(ints); return; } // the radio firmware and pairings
++#endif
+     flash_range_erase(flash_offset, FLASH_WRITE_PAGE_SIZE);
+     restore_interrupts(ints); // Add this
+     reset_flash_speed();
+diff --git a/src/main.c b/src/main.c
+index a3e11fe..835130e 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -44,6 +44,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <LPC47M152.h>
+ #include <uart_16550.h>
+ #include <modxo/lpc_interface.h>
++#if MODXO_BT
++#include <btpad.h>
++extern MODXO_TASK btpad_hdlr;
++#endif
+ #include <hardware/flash.h>
+ 
+ #if !PICO_RP2040
+@@ -80,7 +84,11 @@ void core0_main()
+ {
+     while (true)
+     {
++#if MODXO_BT
++        btpad_core0(xbox_active); // Bluetooth pads: radio and BTstack, once the Xbox is on
++#else
+         __wfi();
++#endif
+     }
+ }
+ 
+@@ -92,6 +100,9 @@ void core1_init() {
+ }
+ 
+ void init_status_led() {
++#if LED_STATUS_PIN < 0
++    return; // Pico W: GPIO25 belongs to the radio (btpad lights the LED through it)
++#endif
+     gpio_init(LED_STATUS_PIN);
+     gpio_set_dir(LED_STATUS_PIN, GPIO_OUT);
+     gpio_put(LED_STATUS_PIN, LED_STATUS_ON_LEVEL);
+@@ -184,6 +195,9 @@ void register_handlers()
+         modxo_register_handler(&serirq_hdlr);
+     }
+     modxo_register_handler(&legacy_display_hdlr);
++#if MODXO_BT
++    modxo_register_handler(&btpad_hdlr);
++#endif
+ }
+ 
+ #define RDID_BUF_SIZE 8

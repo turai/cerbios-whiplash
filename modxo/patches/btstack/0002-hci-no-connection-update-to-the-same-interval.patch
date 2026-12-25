@@ -1,0 +1,15 @@
+diff --git a/src/hci.c b/src/hci.c
+index d3f440424..f2cb0ed58 100644
+--- a/src/hci.c
++++ b/src/hci.c
+@@ -7580,6 +7580,10 @@ static bool hci_run_general_pending_commands(void){
+             // response to L2CAP CON PARAMETER UPDATE REQUEST
+             case CON_PARAMETER_UPDATE_CHANGE_HCI_CON_PARAMETERS:
+                 connection->le_con_parameter_update_state = CON_PARAMETER_UPDATE_NONE;
++                // btpad: the link has such an interval already: nothing to change. (The CYW43439 went silent right
++                // after such a command, with an inquiry on and a Classic pad connected, 2026-12-22.)
++                if ((connection->le_connection_interval >= connection->le_conn_interval_min) &&
++                    (connection->le_connection_interval <= connection->le_conn_interval_max)) break;
+                 hci_send_cmd(&hci_le_connection_update, connection->con_handle, connection->le_conn_interval_min,
+                              connection->le_conn_interval_max, connection->le_conn_latency, connection->le_supervision_timeout,
+                              hci_stack->le_minimum_ce_length, hci_stack->le_maximum_ce_length);

@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:11:00 +0100
+Subject: [PATCH] btpad: fast reports (page scan follows the pads, no sniff),
+ pairing closes on connect, inquiry bursts, opt-in Xbox serial port
+
+---
+ modxo_modules/btpad/bthost.c               | 157 ++++++++++++++++++++-
+ modxo_modules/btpad/btpad.c                |   5 +-
+ modxo_modules/superio/LPC47M152.c          |   6 +-
+ modxo_modules/superio/include/uart_16550.h |   9 ++
+ modxo_modules/superio/uart_16550.c         |  13 +-
+ 5 files changed, 178 insertions(+), 12 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 0f10c4a..491b2cc 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -2,7 +2,8 @@
+  * and the Xbox Series pad (LE, HID over GATT).
+  * Runs on core 0 only (cyw43_arch in poll mode: bthost_poll drives it).
+  *
+- * Pairing, while the window is open (60 s from power-on, or BTPAD_CMD_PAIR):
++ * Pairing, while the window is open (60 s from power-on, or BTPAD_CMD_PAIR;
++ * it closes as soon as any pad connects):
+  * a DualSense in pairing mode (Create + PS held until the light bar
+  * double-blinks) is found by an inquiry; an Xbox pad in pairing mode (its
+  * pair button held until the Xbox button flashes fast) by an LE scan. A
+@@ -15,14 +16,28 @@
+ #include <string.h>
+ #include <pico/cyw43_arch.h>
+ #include <pico/time.h>
++#include <pico/stdio.h>
+ #include <hardware/pio.h>
+ #include "btstack.h"
+ #include "hci_dump_embedded_stdout.h"
+ #include "btpad.h"
+ 
++extern volatile bool superio_serial_enabled;  // modxo_modules/superio (uart_16550.h)
++
+ #define PAIR_WINDOW_MS 60000
+ #define MAX_BONDS 16  // eight Classic (link keys) and eight LE (le_device_db)
+ 
++// Diagnostics (serial "inq", "lescan"): leave one of the pad searches out while pairing.
++static bool dbg_no_inquiry, dbg_no_lescan;
++
++/* Inquiry pacing while pairing. A continuous inquiry starves the console's
++ * Wi-Fi adapter a few cm away (2026-12-17: uploads at 2-3 MB/s instead of
++ * 8.6, pings lost); the LE scan and page scan do not. Short inquiries with
++ * pauses leave the Wi-Fi most of the time. */
++static uint8_t inq_len = 1;        // x 1.28 s
++static uint32_t inq_gap_ms = 2500; // pause after each inquiry (1.28 s on, 2.5 s off: 7.7 MB/s vs 2.4 continuous)
++static uint32_t inq_next_ms;       // no new inquiry before this
++
+ typedef struct {
+     bool used;
+     bool le;              // Bluetooth LE (HID over GATT: Xbox Series pad), else Classic (DualSense)
+@@ -42,6 +57,8 @@ typedef struct {
+     uint8_t seen[BTPAD_SNAPSHOT];  // the last snapshot, for activity
+     uint32_t active_ms;   // last button press or stick move
+     uint32_t combo_ms;    // PS + Options held since (0: not held)
++    uint64_t last_in_us;  // report timing (RATE_LOG_MS): the last report, then the window's count, sum, min, max
++    uint32_t rate_n, rate_sum_us, rate_min_us, rate_max_us, rate_ms;
+ } Conn;
+ static Conn conns[BTPAD_PADS];  // by player slot
+ 
+@@ -62,11 +79,14 @@ static bool inquiry_on;
+ static bool connecting;           // an outgoing connection is being made: no inquiry meanwhile
+ 
+ static int count_bonds(void);
++static uint32_t now_ms(void);
+ 
+-// Inquiry runs while the pairing window is open and no connection is being made.
++// Inquiry runs while the pairing window is open and no connection is being made,
++// inq_len x 1.28 s at a time with inq_gap_ms between (bthost_poll restarts it).
+ static void look(void)
+ {
+-    if (pair_until && !inquiry_on && !connecting && gap_inquiry_start(5) == 0) inquiry_on = true;  // 6.4 s at a time
++    if (pair_until && !dbg_no_inquiry && !inquiry_on && !connecting && (int32_t)(now_ms() - inq_next_ms) >= 0
++        && gap_inquiry_start(inq_len) == 0) inquiry_on = true;
+ }
+ 
+ static uint32_t now_ms(void)
+@@ -258,11 +278,40 @@ static void ds5_input(int slot, Conn *c, const uint8_t *report, uint16_t len)
+     snapshot_in(slot, c, s);
+ }
+ 
++/* How often a pad's reports arrive, logged every RATE_LOG_MS: the part of the
++ * input delay that is the radio's (the pad's report rate, and any gaps). */
++#define RATE_LOG_MS 10000
++static void report_timing(int slot, Conn *c)
++{
++    uint64_t now = time_us_64();
++    if (c->last_in_us) {
++        uint32_t gap = (uint32_t)(now - c->last_in_us);
++        if (!c->rate_n || gap < c->rate_min_us) c->rate_min_us = gap;
++        if (gap > c->rate_max_us) c->rate_max_us = gap;
++        c->rate_sum_us += gap;
++        c->rate_n++;
++    }
++    c->last_in_us = now;
++    uint32_t ms = (uint32_t)(now / 1000);
++    if (!c->rate_ms) c->rate_ms = ms;
++    if (ms - c->rate_ms >= RATE_LOG_MS && c->rate_n) {
++        uint32_t avg = c->rate_sum_us / c->rate_n;
++        btpad_log("player %d: a report every %lu.%02lu ms (min %lu.%02lu, max %lu.%02lu, %lu reports)", slot + 1,
++                  (unsigned long)(avg / 1000), (unsigned long)(avg % 1000 / 10),
++                  (unsigned long)(c->rate_min_us / 1000), (unsigned long)(c->rate_min_us % 1000 / 10),
++                  (unsigned long)(c->rate_max_us / 1000), (unsigned long)(c->rate_max_us % 1000 / 10),
++                  (unsigned long)c->rate_n);
++        c->rate_n = c->rate_sum_us = c->rate_min_us = c->rate_max_us = 0;
++        c->rate_ms = ms;
++    }
++}
++
+ // A pad's new snapshot: published, watched for activity and Guide + Start held.
+ static void snapshot_in(int slot, Conn *c, const uint8_t *s)
+ {
+     btpad_publish(slot, s);
+     uint32_t now = now_ms();
++    report_timing(slot, c);
+     if (moved(s, c->seen)) {
+         memcpy(c->seen, s, sizeof c->seen);
+         c->active_ms = now;
+@@ -407,6 +456,9 @@ static void connected(bool le, uint16_t cid, hci_con_handle_t handle, bd_addr_t
+     c->active_ms = now_ms();
+     btpad_log("%s: player %d", bd_addr_to_str(addr), slot + 1);
+     update_bonds();
++    // a pad is in: the pairing window closes (its inquiry left gaps of 67-78 ms in
++    // the reports). More pads: BTPAD_CMD_PAIR, from the overlay or UIX later.
++    if (pair_until) pairing(false);
+ }
+ 
+ /* Bluetooth LE pads (HID over GATT). We scan while the pairing window is
+@@ -427,9 +479,33 @@ static struct {
+ static uint8_t hids_descriptors[512];
+ static btstack_packet_callback_registration_t sm_cb;
+ 
++/* Page scan, by whether a pad is connected. With none: 40 ms of every 80,
++ * interlaced (two windows back to back), so a pad that pages us gets in at
++ * once. But that leaves the radio almost no time for a connected pad: its
++ * reports came every 16-19 ms (gaps to 69 ms; 2026-12-17). With a pad
++ * connected: one 11.25 ms window every 640 ms (~2%); another pad still connects, it just
++ * takes up to a second longer. */
++static bool page_scan_fast = true;  // as set when the radio came up
++static void page_scan_follow(void)
++{
++    bool fast = true;
++    for (int i = 0; i < BTPAD_PADS; i++) if (conns[i].used) fast = false;
++    if (fast == page_scan_fast) return;
++    page_scan_fast = fast;
++    if (fast) {
++        gap_set_page_scan_activity(0x0080, 0x0040);
++        gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
++    } else {
++        // one 11.25 ms window: interlaced 22.5 ms windows came back to back (gaps to 48 ms)
++        gap_set_page_scan_activity(0x0400, 0x0012);
++        gap_set_page_scan_type(PAGE_SCAN_MODE_STANDARD);
++    }
++    btpad_log("page scan %s", fast ? "fast (no pad connected)" : "light (a pad is connected)");
++}
++
+ static void le_look(void)
+ {
+-    bool want = !le.busy && free_slot() >= 0 && (pair_until || le_device_db_count() > 0);
++    bool want = !dbg_no_lescan && !le.busy && free_slot() >= 0 && (pair_until || le_device_db_count() > 0);
+     bool pairing_scan = pair_until != 0;
+     if (le.scanning && (!want || le.scan_pairing != pairing_scan)) {
+         gap_stop_scan();
+@@ -611,6 +687,7 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+              * were dropped (seen in the HCI dump, 2026-12-16). */
+             gap_set_page_scan_activity(0x0080, 0x0040);
+             gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
++            page_scan_fast = true;
+             /* LE links: initiate at full scan, 7.5-15 ms interval, no slave
+              * latency, 2 s supervision timeout. */
+             gap_set_connection_parameters(0x0030, 0x0030, 6, 12, 0, 200, 0, 0);
+@@ -658,6 +735,7 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+         break;
+     case GAP_EVENT_INQUIRY_COMPLETE:
+         inquiry_on = false;
++        inq_next_ms = now_ms() + inq_gap_ms;
+         look();
+         break;
+     case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+@@ -701,6 +779,10 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+         if (hci_event_encryption_change_get_status(packet))
+             btpad_log("encryption failed (%02x)", hci_event_encryption_change_get_status(packet));
+         break;
++    case HCI_EVENT_MODE_CHANGE:  // sniff is not allowed (link policy); logged in case a pad gets it anyway
++        btpad_log("link mode %d, interval %d slots (status %02x)", hci_event_mode_change_get_mode(packet),
++                  hci_event_mode_change_get_interval(packet), hci_event_mode_change_get_status(packet));
++        break;
+     case HCI_EVENT_ROLE_CHANGE:
+         hci_event_role_change_get_bd_addr(packet, addr);
+         btpad_log("%s: role switch %s (%02x), we are %s", bd_addr_to_str(addr),
+@@ -811,7 +893,8 @@ bool bthost_start(void)
+     att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE);
+     att_server_init(att_db_util_get_address(), NULL, NULL);
+     gap_set_local_name("Xbox Modxo 00:00:00:00:00:00");
+-    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_SNIFF_MODE | LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
++    // no sniff mode: a sleeping link polls the pad every few tens of ms (input delay)
++    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
+     /* Incoming (a paired pad pressing PS): stay slave. Asking the DualSense
+      * for master made it accept the switch and then hang up (0x13, 2026-12-16). */
+     hci_set_master_slave_policy(HCI_ROLE_SLAVE);
+@@ -865,6 +948,67 @@ void bthost_command(uint8_t command)
+     }
+ }
+ 
++/* Diagnostics on the USB serial console, one command per line:
++ *   inqlen <n>  each inquiry lasts n x 1.28 s; inqgap <ms> pause between them
++ *   inq on|off, lescan on|off: leave one pad search out
++ *   pair        open the pairing window; pairstop closes it
++ *   kdserial on|off  let the Xbox see Modxo's serial port (kernel debugger), off by default
++ * Not stored: a restart goes back to the defaults. */
++// A whole-line signed decimal (sscanf would pull in about 40 KB, and this build runs from RAM).
++static bool parse_int(const char *s, int *out)
++{
++    int sign = 1, v = 0;
++    if (*s == '-') { sign = -1; s++; }
++    if (!*s) return false;
++    for (; *s; s++) {
++        if (*s < '0' || *s > '9' || v > 1000) return false;
++        v = v * 10 + (*s - '0');
++    }
++    *out = sign * v;
++    return true;
++}
++
++static void serial_commands(void)
++{
++    static char line[32];
++    static int len;
++    int c;
++    while ((c = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT) {
++        if (c != '\r' && c != '\n') {
++            if (len < (int)sizeof line - 1) line[len++] = (char)c;
++            continue;
++        }
++        line[len] = 0;
++        int v;
++        if (len && !strncmp(line, "inqlen ", 7) && parse_int(line + 7, &v) && v >= 1 && v <= 48) {
++            inq_len = (uint8_t)v;
++            btpad_log("inquiry: %d x 1.28 s, then %lu ms off", inq_len, (unsigned long)inq_gap_ms);
++        } else if (len && !strncmp(line, "inqgap ", 7) && parse_int(line + 7, &v) && v >= 0 && v <= 60000) {
++            inq_gap_ms = (uint32_t)v;
++            btpad_log("inquiry: %d x 1.28 s, then %lu ms off", inq_len, (unsigned long)inq_gap_ms);
++        } else if (len && !strcmp(line, "pair")) {
++            pairing(true);
++        } else if (len && !strcmp(line, "pairstop")) {
++            pairing(false);
++        } else if (len && (!strcmp(line, "inq on") || !strcmp(line, "inq off"))) {
++            dbg_no_inquiry = line[5] == 'f';
++            if (dbg_no_inquiry && inquiry_on) gap_inquiry_stop();
++            btpad_log("inquiry %s", dbg_no_inquiry ? "off" : "on");
++        } else if (len && (!strcmp(line, "lescan on") || !strcmp(line, "lescan off"))) {
++            dbg_no_lescan = line[8] == 'f';
++            btpad_log("LE scan %s", dbg_no_lescan ? "off" : "on");
++        } else if (len && (!strcmp(line, "kdserial on") || !strcmp(line, "kdserial off"))) {
++            // opt in: the Xbox sees Modxo's serial port (kernel debugger) while this terminal is open.
++            // Off by default, see superio_serial_enabled. Until the Pico restarts.
++            superio_serial_enabled = line[10] == 'n';
++            btpad_log("Xbox serial port (kernel debugger) %s", superio_serial_enabled ? "on: next IGR or boot may wait for a debugger" : "off");
++        } else if (len) {
++            btpad_log("commands: pair, pairstop, inq on|off, lescan on|off, inqlen <n x 1.28 s>, inqgap <ms>, kdserial on|off");
++        }
++        len = 0;
++    }
++}
++
+ void bthost_poll(void)
+ {
+     cyw43_arch_poll();
+@@ -918,6 +1062,9 @@ void bthost_poll(void)
+         gap_disconnect(le.handle);
+     }
+     if (hci_get_state() == HCI_STATE_WORKING) le_look();
++    if (hci_get_state() == HCI_STATE_WORKING) page_scan_follow();
++    serial_commands();
++    if (pair_until && !inquiry_on) look();  // after an inquiry's pause
+     // LED: blinks while pairing, on otherwise
+     static bool led = true;
+     bool want = pair_until ? (now / 250) & 1 : true;
+diff --git a/modxo_modules/btpad/btpad.c b/modxo_modules/btpad/btpad.c
+index 8b1e054..fdea1b4 100644
+--- a/modxo_modules/btpad/btpad.c
++++ b/modxo_modules/btpad/btpad.c
+@@ -392,13 +392,16 @@ void btpad_core0(bool xbox_active)
+     else sleep_us(500);
+ }
+ 
++extern volatile bool superio_serial_enabled;  // modxo_modules/superio (uart_16550.h)
++
+ static void init(void)
+ {
++    superio_serial_enabled = false;  // opt in with "kdserial on" (see uart_16550.h)
+     lpc_interface_add_io_handler(BTPAD_PORT_BASE, 0xFFF0, port_read, port_write);
+ }
+ 
+ /* Xbox off: Modxo resets the Pico through the watchdog right after this
+- * (unless a terminal is on its USB serial). Not a hang, so the marker goes;
++ * (unless "kdserial on" and a terminal is on its USB serial). Not a hang, so the marker goes;
+  * with a terminal the next pass of btpad_core0 arms the watchdog again. */
+ static void shutdown(void)
+ {
+diff --git a/modxo_modules/superio/LPC47M152.c b/modxo_modules/superio/LPC47M152.c
+index 9c2b41b..05a2894 100644
+--- a/modxo_modules/superio/LPC47M152.c
++++ b/modxo_modules/superio/LPC47M152.c
+@@ -101,10 +101,10 @@ static void lpc47m152_read_handler(uint16_t address, uint8_t *data)
+             switch (lpc47m152_regs.index_port)
+             {
+             case 0x26:
+-                *data = tud_cdc_connected() ? CONFIG_ADDRESS_L : 0xff;
++                *data = superio_serial_open() ? CONFIG_ADDRESS_L : 0xff;
+                 break;
+             case 0x27:
+-                *data = tud_cdc_connected() ? CONFIG_ADDRESS_H : 0xff;
++                *data = superio_serial_open() ? CONFIG_ADDRESS_H : 0xff;
+                 break;
+             }
+             break;
+@@ -114,7 +114,7 @@ static void lpc47m152_read_handler(uint16_t address, uint8_t *data)
+ 
+ static bool superio_connected(void)
+ {
+-    return tud_cdc_connected();
++    return superio_serial_open();
+ }
+ 
+ static void powerup(void) {
+diff --git a/modxo_modules/superio/include/uart_16550.h b/modxo_modules/superio/include/uart_16550.h
+index 1b6d8a7..3d7eb1e 100644
+--- a/modxo_modules/superio/include/uart_16550.h
++++ b/modxo_modules/superio/include/uart_16550.h
+@@ -9,3 +9,12 @@ Copyright (c) 2024, Shalx <Alejandro L. Huitron shalxmva@gmail.com>
+ #include <modxo.h>
+ extern MODXO_TASK uart_16550_hdlr;
+ 
++
++/* Whether the Xbox sees this serial port (and the LPC47M152 config that points
++ * at it). Upstream: whenever the USB serial port is open on the PC. Boards
++ * with btpad turn it off by default: the open log terminal then made the
++ * Xbox kernel find the port and wait for a debugger (black screen after an
++ * IGR), and core 1 serving the port shared TinyUSB with core 0's log (a
++ * deadlock and a crash, 2026-12-17). btpad's "kdserial on" turns it back on. */
++extern volatile bool superio_serial_enabled;
++bool superio_serial_open(void);  // enabled and the USB serial port open
+diff --git a/modxo_modules/superio/uart_16550.c b/modxo_modules/superio/uart_16550.c
+index 984e5aa..199201c 100644
+--- a/modxo_modules/superio/uart_16550.c
++++ b/modxo_modules/superio/uart_16550.c
+@@ -42,9 +42,16 @@ uint8_t mcr = 0;     // 0x3FC - Modem Control register
+ uint8_t msr = 0;     // 0x3FE - Moden Status register
+ uint8_t scratch = 0; // 0x3FF - arbitrary scratch register
+ 
++volatile bool superio_serial_enabled = true;
++
++bool superio_serial_open(void)
++{
++    return superio_serial_enabled && tud_cdc_connected();
++}
++
+ static void uart_16550_port_write(uint16_t address, uint8_t *data)
+ {
+-    if(tud_cdc_connected()) {
++    if(superio_serial_open()) {
+         // UART Ports
+         if ((address == 0x3F8))
+         {
+@@ -65,7 +72,7 @@ static void uart_16550_port_write(uint16_t address, uint8_t *data)
+ static void uart_16550_port_read(uint16_t address, uint8_t *data)
+ {
+     // UART Ports
+-    if (tud_cdc_connected())
++    if (superio_serial_open())
+     { // If usb serial port is open
+         if (address == 0x3FD)
+         {
+@@ -106,7 +113,7 @@ static void uart_16550_port_read(uint16_t address, uint8_t *data)
+ 
+ static void powerup(void)
+ {
+-    if(tud_cdc_connected())
++    if(superio_serial_open())
+     {
+         tud_cdc_write_clear();
+         tud_cdc_read_flush();

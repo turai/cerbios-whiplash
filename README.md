@@ -1,0 +1,594 @@
+# cerbios-whiplash
+
+A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
+
+> **Work in progress.** Things here are still being tested, features may be
+> missing or broken, and this README is a work in progress too (expect a few
+> weird sentences).
+
+- **Want to use it?** [docs/install.md](docs/install.md) shows how to patch
+  your own Cerbios with the prebuilt files.
+- **Want to know what it does?** See the [plugins](#plugins).
+- **Want to work on it?** See [Building](#building) and
+  [Contributing](#contributing).
+
+**Supported Cerbios: 3.1.0 Beta** (built from the Hybrid image).
+
+- Only the latest Cerbios release is supported. When a new one comes out, the
+  project moves to it, and the old one is dropped once that works on hardware.
+- Plugins and the loader detect the build at boot and stay out of the way on
+  an unknown one.
+
+## What's inside
+
+- **ROM loader** (`module/`): a small module packed into the Cerbios image. It
+  loads `E:\Cerbios\Plugins\*.dll` on every title start, dashlaunch-style.
+  Changing a plugin means copying a file, not reflashing.
+- **Plugins** (`plugins/`): see [below](#plugins).
+- **Apps** (`apps/`): netiso's companions (xvblade, netbrowse, the UIX Lite
+  Launcher patch) and netstats' listener.
+- **Packer** (`packer/`): unpacks and repacks retail and Cerbios BIOS images,
+  with its own LZX encoder. `cerbios-pack` adds the loader.
+
+## Plugins
+
+| Plugin | What it does |
+|---|---|
+| [`netiso`](#netiso) | Plays games from a NAS over the network |
+| [`usbpad`](#usbpad) | Xbox 360, Xbox One / Series and PlayStation pads |
+| [`voicepad`](#voicepad) | Voice chat through those pads (in testing) |
+| [`padmacro`](#padmacro) | Autofire and button macros on any pad (in testing) |
+| [`perf`](#perf) | CPU, GPU, FPS and network speed on screen |
+| [`titleoverlay`](#titleoverlay) | Replaces a game's files without touching the image |
+| [`titlepatch`](#titlepatch) | Byte patches per game |
+| [`needforenhance2`](#needforenhance2) | Need for Speed Underground 2 in 720p (128 MB, best overclocked) |
+| [`fanquiet`](#fanquiet) | Stops the fan boost when overclocked |
+| [`crashlog`](#crashlog) | Saves a log when the console crashes |
+| [`netstats`](#netstats) | Sends temperatures and other figures to a PC |
+| [`netcore`](#netcore) | The network layer the network plugins need |
+| [`ledtest`](plugins/ledtest) | Minimal sample plugin |
+
+- **Settings** go in `E:\Cerbios\Plugins\plugins.ini`.
+- **Logs** go to `E:\Cerbios\`. Logging is always on while the plugins are
+  being tested: the loader and most plugins write one on every boot.
+- **More details**, such as the plugin ABI and recovery, are in
+  [docs/plugins.md](docs/plugins.md).
+
+> **Too many plugins at once can break games on a stock 64 MB console.** Load
+> only the plugins you use.
+
+<details>
+<summary>Why, and an example</summary>
+
+- Every plugin takes some memory: its image, buffers, and for most a thread.
+  Memory-tight games fail to start when too much is gone.
+- Halo 2 crash-loops at boot on 64 MB with crashlog, netcore, netiso,
+  titlepatch and netstats all loaded (its intro video player gets nothing,
+  bugcheck 0x1E). It runs once netstats is removed.
+- A 128 MB upgrade gives them room.
+
+</details>
+
+### netiso
+
+[`netiso`](plugins/netiso) plays redump images from a NAS over UDP (port
+28842), mounted as the DVD drive through Cerbios' vdisk. Needs `netcore`.
+
+It finds the server by itself on the same network. If it can't, name one with
+`NETISO_SERVER = a.b.c.d`.
+
+**The server:** [`xvblade`](apps/xvblade) (Rust), on a NAS or another always-on
+box on the same network as the Xbox.
+
+- Start it with `xvblade -d <ISO folder>`. It needs no root.
+- Let UDP port 28842 in through the firewall.
+- Packaged for Debian, Arch and NixOS.
+- **TODO:** Windows and macOS. They build, but are not tested with a console
+  yet.
+
+**Picking a game on the Xbox:**
+
+- [`netbrowse`](apps/netbrowse): an XBE that lists the server's images and
+  mounts one.
+- [`uixlite`](apps/uixlite): a "Network" category in UIX Lite 0.6's Launcher
+  that lists the images and boots one, so no separate XBE is needed.
+- The overlay's NETWORK tab (with the overlay plugin): the same list over the
+  dashboard or a running game. X pins a game to the top, the last three started
+  come next, left/right jump by first letter.
+
+### usbpad
+
+[`usbpad`](plugins/usbpad) makes other USB gamepads work on the original Xbox,
+through a USB-to-Xbox port adapter.
+
+**Supported pads:**
+
+- wired Xbox 360 pads
+- Xbox One and Series pads
+- DualSense and DualShock 4
+- pads that pose as one of these: the Retro Fighters Hunter 360's ShanWan
+  dongle comes up as a DualShock 4
+
+**Good to know:**
+
+- Games see an original Xbox controller. LB/L1 is White and RB/R1 is Black.
+- Original pads keep working.
+- PrometheOS does not use these pads: usbpad only runs under Cerbios.
+- **Known bug:** once, with the wired 360 pad, the fan stopped at boot (the SMC
+  reported 0%). The cause is unknown and it was not seen again.
+
+<details>
+<summary>What was tested</summary>
+
+- Tested on hardware in UIX and Halo 2, with rumble: Duke, S, the OG Hunter, a
+  wired 360 pad, the Hunter 360 dongle, a DualSense and an Xbox Series pad.
+- The Series pad turns itself off when USB goes quiet. usbpad keeps the bus
+  running over a title switch, and at a cold boot wakes the pad with a USB
+  suspend and resume.
+
+</details>
+
+**Bluetooth pads (testing, not yet stable)** need a Pico W Modxo built from
+[`modxo/`](modxo). They come in as players too.
+
+| Pad | Works on hardware | A report about every |
+|---|---|---|
+| DualSense | pairing, reconnect, rumble, turning it off, IGR | 1.3 ms, also while a game streams over Wi-Fi |
+| Xbox Series (Bluetooth LE) | pairing, reconnect, rumble, IGR | 15 ms |
+
+**Settings for every pad:**
+
+- `USBPAD_POLL1MS = True`: games read the pads every 1 ms instead of 4.
+- `USBPAD_LOG = True`: a status line every 10 s in `usbpad.log`.
+- `USBPAD_DEADZONE` (percent): the stick dead zone.
+- `USBPAD_ANTIDEADZONE` (percent): skips the game's own dead zone, so the
+  smallest move already counts. Details in [docs/plugins.md](docs/plugins.md).
+
+**The overlay's CONTROLLERS tab** (with the overlay plugin), while a game runs:
+
+- shows each port's pad, with the battery of a DualSense or Series pad over
+  Bluetooth
+- opens Bluetooth pairing; hold Black for 2 seconds on that row to forget every
+  paired pad and pair again, or on the Port row to forget only that pad (needs
+  the Pico W's Modxo updated too)
+- changes each port's dead zones and `voicepad` volumes
+- sets a DualSense's light bar color: 16 steps around the rainbow, or the
+  player's own (`USBPAD_LIGHT`, 1 to 16 or 0). Over Bluetooth this needs the
+  Pico W's Modxo updated too.
+
+The tab saves its settings per port in `plugins.ini`, as `USBPAD_DEADZONE1` to
+`4` and so on. Keys without a number set every port that has none of its own.
+
+> **These settings belong to the port, not to the controller.** If players have
+> their own settings, connect the Bluetooth pads in the same order every time.
+
+<details>
+<summary>How pads get their ports</summary>
+
+- Wired pads always have the port they are plugged into.
+- Bluetooth pads get ports in the order they connect: the first is port 1, the
+  next port 2. If something is plugged in there, it is the next free one.
+- usbpad cannot tell which pad is whose.
+
+</details>
+
+<details>
+<summary>The controller icon, and credits</summary>
+
+- The icon needs `plugins/overlay/pad.ovi` in `E:\Cerbios\overlay\`. Without it
+  the tab shows the orb.
+- It is our own model. Its dimensions come from
+  [Wesk's 3D scans of a Controller S](https://bitbuilt.net/forums/threads/xbox-s-oem-controller-scan.3829/),
+  which we got from [Deses' GrabCAD page](https://grabcad.com/deses.12-1/models).
+  Thank you!
+
+</details>
+
+### padmacro
+
+[`padmacro`](plugins/padmacro) (**in testing**; autofire works in Halo 2) adds
+autofire and macros to any pad. Needs `usbpad`, and the overlay to turn it on.
+
+1. In the game, open the overlay's CONTROLLERS tab and pick a **Macro
+   profile**, A to D, for your port. It is Off by default.
+2. Close the menu. Hold **Back** and press a button: the pad shakes once and
+   that button now has autofire. Do it again to turn it off (two shakes).
+
+- A, B, X, Y, Black, White and the triggers can have autofire. White cannot
+  while the modifier is Back: Back + White opens the overlay.
+- Autofire is always off when a game starts.
+- The game still gets Back: a tap when you let go of it, a hold after a quarter
+  of a second. IGR combinations go through.
+- The tab also changes the modifier (Back, White, Black, L3, R3) and the speed
+  (5 to 30 presses a second). A game at 30 fps sees 15 at most.
+- Every game has its own profiles, and ports can share one: a change to it is
+  for all of them. They are text files in `E:\Cerbios\padmacro\<TITLEID>\`.
+- The log is `E:\Cerbios\padmacro.log`.
+
+**To record a macro**, in the CONTROLLERS tab:
+
+1. On **Record macro**, choose its button with left / right and press A. The menu
+   closes and the pad shakes once.
+2. Play it. Recording starts at your first press.
+3. Press the modifier to stop. Two shakes: saved. Three: nothing was saved.
+
+Hold Black for 2 seconds on that row to delete the button's macro. Opening the
+menu while recording gives the recording up.
+
+**Macros** are lines in a profile's file (`A.txt` to `D.txt`), recorded or
+written by hand. `MACRO_B` plays when you hold the modifier, press B and let go
+of it; pressing the modifier again stops it. A button with a macro has no
+autofire.
+
+```
+MACRO_B  = Black LT LT Right Right
+MACRO_Y  = +A 50 -A 30 +X 500 -X
+MACRO_UP = LX=100 +RT 1000 LX=0
+```
+
+- `A` is a tap: 50 ms down, 50 ms up. `+A` presses, `-A` releases, a number
+  waits that many milliseconds.
+- Buttons: `A B X Y Black White LT RT Up Down Left Right Start Back L3 R3`. All
+  but the last four can have a macro.
+- Sticks: `LX LY RX RY`, from -100 to 100 percent. 0 is the centre.
+- A line with a mistake is left out, and the log says at which word.
+- The file is read when a game starts and when you pick the profile in the tab.
+
+### voicepad
+
+[`voicepad`](plugins/voicepad) (**in testing**, off by default) gives voice chat
+through usbpad's pads. Needs `usbpad`.
+
+Games see an Xbox Communicator in the controller's top slot whenever a headset
+is plugged into one of these:
+
+- a DualSense, on USB or over Bluetooth (Pico W Modxo)
+- a wired Xbox One / Series pad
+- a wired 360 pad (**untested**; its output is 8 kHz)
+
+The DualSense's mute button mutes it and lights its mute LED.
+
+**Settings:**
+
+- `VOICEPAD = True`: turns it on.
+- `VOICEPAD_PADMIC = True`: uses the pad's own microphone and speaker when
+  nothing is in the jack.
+- `VOICEPAD_MICGAIN` and `VOICEPAD_VOLUME`: in percent.
+- `VOICEPAD_TEST = tone`: the game hears a 440 Hz tone.
+- `VOICEPAD_TEST = echo`: each pad plays its microphone back.
+- `VOICEPAD_LOG = True`: sound counts every 10 s in `voicepad.log`.
+
+**Tested** in Rainbow Six 3 with a DualSense (USB and Bluetooth) and a Series
+pad (USB). A chat with another player is not tested yet.
+
+<details>
+<summary>Sound over Bluetooth, building and the log</summary>
+
+- Over Bluetooth the pad's sound is Opus, coded on the Xbox. It takes about
+  5-10% of the CPU while sound plays.
+- The code is libopus's CELT, a git submodule: run `git submodule update --init`
+  before building.
+- The log is `E:\Cerbios\voicepad.log`.
+
+</details>
+
+### perf
+
+[`perf`](plugins/perf) shows CPU, GPU, FPS, frame times and (with `netcore`)
+network speed each way, measured in 1 s windows. They are:
+
+- on the overlay's PERF tab
+- in a small box in a corner of the running game, MangoHud style
+
+**Settings**, also on the PERF tab's first two rows:
+
+- `PERF_OSD = True`: shows the box.
+- `PERF_CORNER = TopLeft`, `TopRight`, `BottomLeft` or `BottomRight`.
+
+**The box needs** `EnableScreenshots` or `InAppLCDEnable` on in Cerbios (it is
+drawn at Cerbios' frame hook), and the stock dashboard's font on C:. It does not
+need the overlay plugin. After the overlay closes, the box comes back about a second
+later, once it has measured a full second of the game itself.
+
+**The Net line** means that `netcore` runs the network, not that there is
+traffic. It can be missing while the network works, and **this is intentional**:
+
+- It can be missing in the dashboard after a cold boot, if the link comes up
+  only after the plugins load (WiFi bridges). The dashboard's own traffic, such
+  as FTP, is not counted then.
+- It appears once `netiso` uses the network or the next title starts.
+
+<details>
+<summary>Why the Net line works this way</summary>
+
+- With the box on when a game starts and a network cable in, perf has `netcore`
+  start the network. The speeds then show in games nothing else uses it for.
+  This takes about 320 KB of memory.
+- Without a link, perf leaves the network alone and does not wait: waiting would
+  slow down every boot without one.
+- Taking the network over later would disturb the title already using it.
+
+</details>
+
+<details>
+<summary>What it costs, and what the figures mean</summary>
+
+- The box costs next to nothing. It is redrawn twice a second and the GPU copies
+  it onto each frame (36 words in the game's own command buffer).
+- FPS counts the GPU's frames, not the hook's.
+- GPU % is the time the GPU is busy, waiting on memory included.
+
+</details>
+
+### titleoverlay
+
+[`titleoverlay`](plugins/titleoverlay) replaces or adds a game's disc files with
+files from the HDD, without touching the image. Mods that ship as changed files
+(a patched `default.xbe`, a config file, translated text) work with the plain
+redump, ISO or CCI.
+
+**To use it,** put the files in `E:\Cerbios\titleoverlay\<TITLEID>\`, in the same
+folders as on the disc. `<TITLEID>` is the game's title id in hex, e.g.
+`4D530064` for Halo 2.
+
+- The game sees one merged disc: the HDD file where there is one, the disc
+  everywhere else. New files and folders work too.
+- It works with the DVD drive, an image on the HDD and netiso.
+- **Tested on hardware:** Halo 2 HD (grimdoomer's 720p, its `default.xbe` and
+  `hd_config.ini`) on the stock Halo 2 over netiso.
+- **Still untested:** a real game or file browser listing an overlaid folder.
+
+<details>
+<summary>Long file names</summary>
+
+FATX limits HDD names to 42 characters. For longer disc names, put a `names.txt`
+in the title's folder, with one `disc path = HDD path` per line:
+
+```
+maps\a_very_long_map_name.map = maps\long1.map
+```
+
+</details>
+
+<details>
+<summary>What is merged, how listing was tested, and the log</summary>
+
+- Merged: opening a file (also the kernel loading `default.xbe`), checking that
+  it exists, and listing a folder.
+- Folder listings and the exists check were tested only in an unconventional
+  way. A temporary self-test built into the plugin listed `D:\` and an added
+  folder through the hooked kernel calls while Halo 2 ran in xemu, and logged the
+  result. No game or dashboard listed the merged disc.
+- The game's opens are logged to `E:\Cerbios\titleoverlay.log`.
+
+</details>
+
+### titlepatch
+
+[`titlepatch`](plugins/titlepatch) applies byte patches per title from
+`E:\Cerbios\titlepatches.txt`, before the game's entry point. The files on disk
+stay as they are.
+
+`plugins/titlepatch/jmp2tp.py` turns a `.jmp` patch (720p and similar packs) into
+these lines. It takes the original bytes from the game's XBE, ISO or CCI.
+
+### needforenhance2
+
+[`needforenhance2`](plugins/needforenhance2) runs Need for Speed Underground 2
+(USA) in native 1280x720, widescreen, at 30 fps.
+
+**Needs a 128 MB console, and overclocking it is strongly recommended.** The game
+is clearly smoother that way. Even overclocked it drops below 30 fps once in a while;
+at stock clocks it does so far more often, mostly to 26 to 29 fps. The same console,
+driving around the city and the hills:
+
+| | Overclocked | Stock clocks |
+|---|---|---|
+| CPU / GPU / memory | 802 / 292 / 219 MHz | 733 / 233 / 200 MHz |
+| Time at a full 30 fps | 99 % | 82 % |
+| Frames that come late | 0.3 % | 3.1 % |
+
+Cerbios sets the clocks: see "Overclocking" in `cerbios.ini`, and read the warning
+there. Every console has its own limit, so go up in small steps. With a faster CPU
+also set `AdvCPUSupport = True`, or the game itself runs too fast.
+
+What the plugin does:
+
+- draws the game at the full 1280x720 with a widescreen field of view
+  (Nemesis2000's patch)
+- keeps menus and HUD undistorted and moves the race HUD into the corners
+- makes the game's drawing cheaper, with hardly a visible difference. Without
+  that, native 720p ran at about 20 fps even overclocked
+- fixes what goes wrong at 720p: a ghost image from the speed blur, raindrops that
+  covered only part of the picture, and sprites the game parks off-screen
+
+**Settings.** None are needed. The ones you may want, in `plugins.ini`:
+
+| You want | Set | The price |
+|---|---|---|
+| More speed | `NFSU2_RENDERWIDTH = 1024` | a softer picture (1024x576, scaled up) |
+| No blur with nitrous and at high speed | `NFSU2_SPEEDBLUR = False` | none |
+| Tire smoke | `NFSU2_TIRESMOKE = True` | slower when the tires smoke, most of all in drift races |
+| Up to 60 fps | `NFSU2_60FPS = True` | uneven: only easy places get there |
+| The HUD further in, for a TV that crops the edges | `NFSU2_OVERSCAN = True` | none |
+
+The overlay's MODS tab (with the overlay plugin) switches some of them while you play:
+speed blur, color filter, fast pad, and tire smoke (from the next race on).
+
+<details>
+<summary>All settings</summary>
+
+See also [docs/plugins.md](docs/plugins.md). Each line shows the default.
+
+The picture:
+
+- `NFSU2_RENDERWIDTH = 1280`: render width, a multiple of 64 from 640 to 1280 (the
+  height is 9/16 of it). Below 1280 the picture is scaled up. That helps wherever the
+  GPU is the limit. Menus and HUD look the same at every width
+- `NFSU2_HEADLIGHTS = True`: the light of your car's headlights on the road
+- `NFSU2_COLORFILTER = True`: the game's color filter (darker, more contrast, a tint
+  that depends on the place), done by the video output instead of the GPU
+- `NFSU2_SPEEDBLUR = True`: zoom blur with nitrous and at high speed
+- `NFSU2_POSTFX = False`: two more full-screen effects. Nobody saw a difference in our
+  tests, and they are slow
+- `NFSU2_TIRESMOKE = False`: tire smoke on the road (wheelspin, skids, drifts).
+  Dirt, grass and water sprays are always there
+- `NFSU2_OVERSCAN = False`: pulls the race HUD further in
+
+Speed. These are only worth changing to track down a problem
+([how they work](plugins/needforenhance2/README.md)):
+
+- `NFSU2_60FPS = False`: lets the game run faster than 30 fps where it can
+- `NFSU2_THIRDBUFFER = True`: a third frame buffer, so a single slow frame does not
+  show
+- `NFSU2_OVERLAP = True`: CPU and GPU work at the same time
+- `NFSU2_LEANPASSES = True`: leaves out drawing steps without a visible result (works
+  only while `NFSU2_POSTFX` is off)
+- `NFSU2_FASTLIGHTS = True`: cheaper headlights that look the same
+- `NFSU2_FASTPAD = True`: pad input counts one frame earlier. This makes up for the
+  frame that `NFSU2_OVERLAP` adds
+- `NFSU2_MINSIZE = 30`: leaves out walls and plants that look smaller than this many
+  pixels (`0`: draws them all)
+- `NFSU2_FARLOD = 80`: plants that look smaller than this are drawn in their simplest
+  version (`0`: never)
+
+</details>
+
+<details>
+<summary>Performance, and the console it was measured on</summary>
+
+- Where the game drops below 30 fps, the GPU is nearly always the limit, and the CPU
+  only in a few places. So a faster GPU helps most.
+- Measured on one console with a 128 MB RAM upgrade, at the highest clocks it runs
+  stable with and at stock clocks, in free roam.
+- A 64 MB console cannot run the plugin at all: the 720p buffers do not fit. The
+  plugin also raises the kernel's limit that keeps contiguous memory below 64 MB.
+
+</details>
+
+### fanquiet
+
+[`fanquiet`](plugins/fanquiet) stops the fan boost that Cerbios applies when
+overclocked. Set `OCFANBOOST = false`.
+
+### crashlog
+
+[`crashlog`](plugins/crashlog) records a bugcheck: the code, parameters and
+caller.
+
+- It saves them, quick-reboots, and writes them to `E:\Cerbios\crash.log` on the
+  next boot.
+- With `netcore` loaded it also broadcasts the log on the LAN, at the moment of
+  the crash and again after the reboot.
+  [`listen.py`](apps/netstats/listen.py) prints it.
+
+### netstats
+
+[`netstats`](plugins/netstats) broadcasts figures once a second as a raw Ethernet
+frame. Needs `netcore`.
+
+- It sends temperatures, fan, CPU clock, free memory and the network rate (whole
+  NIC and the game's own).
+- [`listen.py`](apps/netstats/listen.py) prints them on a PC.
+
+### netcore
+
+[`netcore`](plugins/netcore) is the shared network layer. It owns the NIC and the
+title's virtual NIC, and network plugins send and receive through it, so they can
+share the one NIC. `netiso` and `netstats` need it.
+
+- The console gets its address by DHCP, or netcore takes the one the game got.
+- For a fixed address, set `NETCORE_IP`, `NETCORE_MASK` and `NETCORE_GATEWAY`.
+
+> **Update `netcore`, `netiso`, `netstats`, `crashlog` and `usbpad` together.**
+> They do not work with a netcore from before the change to UDP, nor the older
+> ones with this netcore.
+
+## Building
+
+**Ready-made:** the [`build` action](.github/workflows/build.yml) runs on every
+push to main. Its zips are on the run's page.
+
+<details>
+<summary>What the action builds</summary>
+
+- The plugins, the loader, netbrowse and the Pico W Modxo.
+- The packer, xvblade and xvbx, for Linux and Windows (x64, arm64) and macOS
+  (arm64).
+- Pushing a tag `v*` makes a release of the zips.
+- It takes RXDK's latest version, as upstream keeps no older ones.
+  `BUILD-INFO.txt` in the zips names it.
+
+</details>
+
+**By hand,** you need:
+
+- clang and make, for the packer
+- the RXDK toolchain in `~/.local/share/rxdk` (or `RXDK=` / `RXDK_LLVM=`), for the
+  loader and plugins
+
+`.github/scripts/install-rxdk.sh` installs RXDK on Linux x64 (it leaves an
+existing one alone). `shell.nix` provides the host part.
+
+```
+make -C packer               # packer/packer
+module/build.sh              # module/build/module.sys
+plugins/build.sh             # plugins/build/*.dll
+packer/cross.sh out/packer   # the packer for every platform (needs zig)
+modxo/build.sh               # Pico W Modxo with Bluetooth pads (see modxo/README.md)
+```
+
+**Make a plugin-enabled BIOS** (bring your own Cerbios image; none is included):
+
+```
+packer/packer cerbios-unpack Cerbios.bin unpacked
+cp module/build/module.sys unpacked/
+packer/packer cerbios-pack unpacked cerbios-whiplash.bin
+```
+
+Then copy the plugins you want to `E:\Cerbios\Plugins\`.
+
+**Recovery:** a Cerbios recovery boot (eject power-on, or PrometheOS's safe mode)
+skips all plugins. See [docs/plugins.md](docs/plugins.md).
+
+### Tests and tools
+
+- `module/test/run.sh`: runs the loader under qemu-i386 against a fake kernel.
+- `plugins/netiso/test/host.c`: netiso's client and netcore's IP code on a PC,
+  against a running xvblade.
+- `plugins/netcore/test/ip_test.c`: unit test of netcore's IP code.
+- `make -C packer test`: LZX round trip against stock kernels in `res/` (not
+  included).
+
+## Contributing
+
+This project is mostly written by, and meant to be worked on with, an LLM coding
+agent. A human sets the direction and tests on real consoles.
+
+The code comments and docs are dense working notes (addresses, why each check
+exists, what was tried on hardware), so an agent can pick the work up again.
+
+**That is not a licence to vibe-code.** Every change, by an agent or a person,
+starts from a plan:
+
+- what it is for
+- how it fits the existing design
+- what could break (a bricked boot, a corrupted disk, another Cerbios build)
+- how it will be checked
+
+Read the code and docs it touches first, keep the change as small as the plan
+needs, and verify it before calling it done. Code that nobody can explain does
+not go in.
+
+## Docs
+
+- [docs/install.md](docs/install.md): installing the prebuilt files
+- [docs/plugins.md](docs/plugins.md): the loader, the plugin ABI and recovery
+- [docs/cerbios-sdk.md](docs/cerbios-sdk.md): Cerbios internals plugins use, per
+  build
+- [docs/cerbios-vdisk.md](docs/cerbios-vdisk.md): the virtual disc driver netiso
+  hooks
+- [docs/nic-trap.md](docs/nic-trap.md),
+  [docs/xdk-nic-driver.md](docs/xdk-nic-driver.md): NIC notes
+- [modxo/README.md](modxo/README.md): Bluetooth pads through a Pico W Modxo
+  (testing): build, flash layout, pairing, debugging

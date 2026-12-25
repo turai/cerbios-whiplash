@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:16:36 +0100
+Subject: [PATCH] btpad: diagnostics and stopgaps for a stuck LE reconnect (not
+ a fix)
+
+Once, after a battery swap, the Series pad was never seen again until the
+Pico restarted, with nothing in the log; not reproduced, cause unknown.
+Present for diagnostics: a serial 'status' command (scan, connect, lookup,
+players). Stopgaps, each a guess: the LE scan restarts after 10 s with no
+advert from anything; an LE player is freed at link down too, not only at
+hids_client's HID_SERVICE_DISCONNECTED; a resolvable private address is
+checked against the stored keys. Replace with the real fix once found.
+---
+ modxo_modules/btpad/bthost.c | 103 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index a08250e..d7b9578 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -554,6 +554,8 @@ static void connected(bool le, uint16_t cid, hci_con_handle_t handle, bd_addr_t
+ #define LE_SETUP_MS 30000     // link up but no HID service yet: dropped after
+ static struct {
+     bool scanning, scan_pairing;  // scan on, and with the pairing settings
++    uint32_t scan_ms, advert_ms;  // scan last (re)started, last advert heard (any device)
++    uint32_t adverts;             // adverts heard since the radio came up
+     bool busy;                    // a pad being set up
+     hci_con_handle_t handle;      // its link, once up
+     bd_addr_t addr;
+@@ -595,7 +597,20 @@ static void le_look(void)
+         gap_stop_scan();
+         le.scanning = false;
+     }
++    /* A scan that hears nothing for 10 s has stopped in the radio, whatever
++     * le.scanning says (phones nearby advertise all the time): start it again.
++     * Suspected after a Series pad swapped batteries and was never seen again
++     * until the Pico restarted (2026-12-21, not reproduced). */
++    if (want && le.scanning) {
++        uint32_t now = now_ms(), heard = le.advert_ms > le.scan_ms ? le.advert_ms : le.scan_ms;
++        if (now - heard > 10000) {
++            btpad_log("LE scan heard nothing for 10 s: restarted");
++            gap_stop_scan();
++            le.scanning = false;
++        }
++    }
+     if (want && !le.scanning) {
++        le.scan_ms = now_ms();
+         /* While pairing: active (scan responses too), 15 ms of every 60.
+          * Otherwise passive, 10 ms of every 100: a stored pad switched on
+          * advertises every 20-30 ms. The radio shares its time with Classic
+@@ -621,8 +636,33 @@ static bool le_pad_advert(const uint8_t *data, uint8_t len)
+     return true;
+ }
+ 
++/* A stored pad may come back under a resolvable private address (the Series
++ * pad did after a battery swap): its advert's address is checked against the
++ * stored identity keys (sm_address_resolution_lookup, one at a time), and one
++ * that resolves is connected as stored. Addresses that are not ours (phones
++ * nearby) are remembered so each is asked about once. */
++static struct {
++    bool busy;
++    uint32_t since;  // a lookup unanswered for a second is given up
++    bd_addr_t addr;
++    bd_addr_type_t type;
++    bd_addr_t strangers[8];
++    int next_stranger;
++} rpa;
++
++static bool is_stranger(const bd_addr_t addr)
++{
++    for (int i = 0; i < 8; i++)
++        if (!bd_addr_cmp(rpa.strangers[i], addr)) return true;
++    return false;
++}
++
++static void le_connect_to(const bd_addr_t addr, bd_addr_type_t type, bool stored);
++
+ static void le_advert(const uint8_t *packet)
+ {
++    le.advert_ms = now_ms();
++    le.adverts++;
+     if (le.busy) return;
+     uint8_t kind = gap_event_advertising_report_get_advertising_event_type(packet);
+     if (kind == 2 || kind == 3) return;  // not connectable
+@@ -631,9 +671,23 @@ static void le_advert(const uint8_t *packet)
+     bd_addr_type_t type = (bd_addr_type_t)gap_event_advertising_report_get_address_type(packet);
+     if (connected_addr(addr) || free_slot() < 0) return;
+     bool stored = le_bond(addr, type) >= 0;
++    if (rpa.busy && now_ms() - rpa.since > 1000) rpa.busy = false;
++    if (!stored && type == BD_ADDR_TYPE_LE_RANDOM && (addr[0] & 0xC0) == 0x40 && le_device_db_count() > 0 &&
++        !rpa.busy && !is_stranger(addr) && sm_address_resolution_lookup(type, addr) == 0) {
++        rpa.busy = true;
++        rpa.since = now_ms();
++        bd_addr_copy(rpa.addr, addr);
++        rpa.type = type;
++        if (!pair_until) return;  // while pairing it may also be a new pad: go on
++    }
+     if (!stored && (!pair_until || !le_pad_advert(gap_event_advertising_report_get_data(packet),
+                                                   gap_event_advertising_report_get_data_length(packet))))
+         return;
++    le_connect_to(addr, type, stored);
++}
++
++static void le_connect_to(const bd_addr_t addr, bd_addr_type_t type, bool stored)
++{
+     gap_stop_scan();
+     le.scanning = false;
+     le.busy = true;
+@@ -649,6 +703,26 @@ static void le_advert(const uint8_t *packet)
+     }
+ }
+ 
++// The answer to le_advert's lookup (handle 0: not a connection's).
++static void rpa_result(const uint8_t *packet, bool ours)
++{
++    bd_addr_t addr;
++    if (ours) sm_event_identity_resolving_succeeded_get_address(packet, addr);
++    else sm_event_identity_resolving_failed_get_address(packet, addr);
++    if (!rpa.busy || bd_addr_cmp(addr, rpa.addr)) return;
++    rpa.busy = false;
++    if (!ours) {
++        bd_addr_copy(rpa.strangers[rpa.next_stranger], addr);
++        rpa.next_stranger = (rpa.next_stranger + 1) % 8;
++        return;
++    }
++    bd_addr_t identity;
++    sm_event_identity_resolving_succeeded_get_identity_address(packet, identity);
++    btpad_log("%s is stored pad %s (private address)", bd_addr_to_str(addr), bd_addr_to_str(identity));
++    if (le.busy || connected_addr(addr) || free_slot() < 0) return;
++    le_connect_to(addr, rpa.type, true);
++}
++
+ static void le_done(void)
+ {
+     le.busy = false;
+@@ -754,6 +828,12 @@ static void sm_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t s
+     (void)channel; (void)size;
+     if (type != HCI_EVENT_PACKET) return;
+     switch (hci_event_packet_get_type(packet)) {
++    case SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED:
++        rpa_result(packet, true);
++        break;
++    case SM_EVENT_IDENTITY_RESOLVING_FAILED:
++        rpa_result(packet, false);
++        break;
+     case SM_EVENT_JUST_WORKS_REQUEST:
+         sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
+         break;
+@@ -946,6 +1026,15 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+             if (links[i].used && links[i].handle == hci_event_disconnection_complete_get_connection_handle(packet))
+                 links[i].used = false;
+         if (le.busy && le.handle == hci_event_disconnection_complete_get_connection_handle(packet)) le_done();
++        // hids_client frees an LE pad's player at its HID_SERVICE_DISCONNECTED; should that ever
++        // not come, the player would stay taken and the pad's adverts ignored as "connected"
++        for (int i = 0; i < BTPAD_PADS; i++)
++            if (conns[i].used && conns[i].le &&
++                conns[i].handle == hci_event_disconnection_complete_get_connection_handle(packet)) {
++                btpad_log("player %d disconnected (link down)", i + 1);
++                conns[i].used = false;
++                btpad_absent(i);
++            }
+         btpad_log("link down, reason %02x", hci_event_disconnection_complete_get_reason(packet));
+         break;
+     case HCI_EVENT_HID_META:
+@@ -1140,6 +1229,20 @@ static void serial_commands(void)
+             btpad_log("inquiry: %d x 1.28 s, then %lu ms off", inq_len, (unsigned long)inq_gap_ms);
+         } else if (len && !strcmp(line, "pair")) {
+             pairing(true);
++        } else if (len && !strcmp(line, "status")) {
++            uint32_t now = now_ms();
++            btpad_log("status: radio %s, pairing %s, %d pads stored (%d LE), free player %d",
++                      hci_get_state() == HCI_STATE_WORKING ? "up" : "not up", pair_until ? "open" : "closed",
++                      count_bonds(), le_device_db_count(), free_slot() + 1);
++            btpad_log("status: LE scan %s%s, %lu adverts, last %lu ms ago; connect %s (%lu ms, %s); lookup %s",
++                      le.scanning ? "on" : "off", le.scan_pairing ? " (pairing)" : "", (unsigned long)le.adverts,
++                      (unsigned long)(le.advert_ms ? now - le.advert_ms : 0), le.busy ? "busy" : "idle",
++                      (unsigned long)(le.busy ? now - le.since : 0), bd_addr_to_str(le.addr), rpa.busy ? "busy" : "idle");
++            for (int i = 0; i < BTPAD_PADS; i++)
++                if (conns[i].used)
++                    btpad_log("status: player %d %s %s, handle %04x, last input %lu ms ago", i + 1, conns[i].le ? "LE" : "Classic",
++                              bd_addr_to_str(conns[i].addr), conns[i].le ? conns[i].handle : 0,
++                              (unsigned long)(conns[i].last_in_us ? now - (uint32_t)(conns[i].last_in_us / 1000) : 0));
+         } else if (len && !strcmp(line, "pairstop")) {
+             pairing(false);
+         } else if (len && (!strcmp(line, "inq on") || !strcmp(line, "inq off"))) {

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:57:24 +0100
+Subject: [PATCH] MODXO_NO_LEDSTRIP and MODXO_NO_LCD leave out ws2812 and
+ legacy_display; the Pico W board sets both (~26 KB of RAM)
+
+---
+ CMakeLists.txt              | 15 +++++++++++++--
+ boards/official_picow.cmake |  2 ++
+ src/main.c                  | 14 +++++++++++++-
+ 3 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c0e93e4..527bf19 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -89,14 +89,25 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
+     pico_multicore
+     modxo
+     no-OS-FatFS-SD-SDIO-SPI-RPi-Pico
+-    ws2812
+     serirq
+-    legacy_display
+     superio
+     flashrom
+     lpc_mapper
+ )
+ 
++# A board can leave out the RGB LED strips (MODXO_NO_LEDSTRIP) and the LCD
++# (MODXO_NO_LCD) for their RAM: copy_to_ram keeps all code and data there.
++if(MODXO_NO_LEDSTRIP)
++    target_compile_definitions(${PROJECT_NAME} PRIVATE MODXO_NO_LEDSTRIP=1)
++else()
++    target_link_libraries(${PROJECT_NAME} PRIVATE ws2812)
++endif()
++if(MODXO_NO_LCD)
++    target_compile_definitions(${PROJECT_NAME} PRIVATE MODXO_NO_LCD=1)
++else()
++    target_link_libraries(${PROJECT_NAME} PRIVATE legacy_display)
++endif()
++
+ if(MODXO_BT)
+     # Bluetooth pads (modxo_modules/btpad), and the radio firmware placed in the reserved bank
+     target_link_libraries(${PROJECT_NAME} PRIVATE btpad)
+diff --git a/boards/official_picow.cmake b/boards/official_picow.cmake
+index 737c3e2..ccd5e07 100644
+--- a/boards/official_picow.cmake
++++ b/boards/official_picow.cmake
+@@ -62,6 +62,8 @@ set(PICO_BOARD pico_w)
+ set(BOARD_FLASH_SIZE 2097152)
+ set(MODXO_BT 1)
+ set(MODXO_NO_SDCARD 1)  # no SD slot on a Pico W, and its RAM is needed for BTstack
++set(MODXO_NO_LEDSTRIP 1)  # likewise: no RGB LED strips (ws2812, ~8 KB of RAM)
++set(MODXO_NO_LCD 1)       # and no LCD (legacy_display, ~9 KB)
+ add_compile_definitions(
+     MODXO_BT=1
+     MODXO_NO_SDCARD=1
+diff --git a/src/main.c b/src/main.c
+index 835130e..ecb40ad 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -38,9 +38,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <modxo.h>
+ #include <modxo_pinout.h>
+ #include <modxo/modxo_ports.h>
++#if !MODXO_NO_LEDSTRIP
+ #include <ws2812.h>
++#endif
++#include <modxo/config_nvm.h>
+ #include <serirq.h>
++#if !MODXO_NO_LCD
+ #include <legacy_display.h>
++#endif
+ #include <LPC47M152.h>
+ #include <uart_16550.h>
+ #include <modxo/lpc_interface.h>
+@@ -58,10 +63,13 @@ extern MODXO_TASK btpad_hdlr;
+ 
+ // Modxo nvm contents
+ nvm_register_t* nvm_registers[] = {
++#if !MODXO_NO_LEDSTRIP
+     &ws2812_nvm,
++#endif
++    NULL,  // the end (keeps the array from being empty)
+ };
+ 
+-uint8_t nvm_total_registers = sizeof(nvm_registers) / sizeof(nvm_registers[0]);
++uint8_t nvm_total_registers = sizeof(nvm_registers) / sizeof(nvm_registers[0]) - 1;
+ uint8_t detected_clkdiv = 0;
+ 
+ bool reset_pin = false;
+@@ -190,11 +198,15 @@ void register_handlers()
+     modxo_register_handler(&LPC47M152_hdlr);
+     modxo_register_handler(&uart_16550_hdlr);
+     modxo_register_handler(&config_nvm_hdlr);
++#if !MODXO_NO_LEDSTRIP
+     modxo_register_handler(&ws2812_hdlr);
++#endif
+     if(MODXO_VARIANT != MODXO_VARIANT_R3MUX) {
+         modxo_register_handler(&serirq_hdlr);
+     }
++#if !MODXO_NO_LCD
+     modxo_register_handler(&legacy_display_hdlr);
++#endif
+ #if MODXO_BT
+     modxo_register_handler(&btpad_hdlr);
+ #endif

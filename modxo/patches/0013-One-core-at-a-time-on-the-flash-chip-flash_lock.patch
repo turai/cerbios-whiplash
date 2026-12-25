@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:45:35 +0100
+Subject: [PATCH] One core at a time on the flash chip (flash_lock)
+
+Core 0 read and wrote the pairing store, and loaded the radio firmware, while core 1 could be erasing or programming flash for the Xbox.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modxo/CMakeLists.txt                      |  2 +-
+ modxo/config/config_nvm.c                 |  3 ++
+ modxo/flash_lock.c                        | 32 ++++++++++++++++
+ modxo/include/modxo/flash_lock.h          | 19 ++++++++++
+ modxo_modules/btpad/CMakeLists.txt        |  4 ++
+ modxo_modules/btpad/bthost.c              |  8 +++-
+ modxo_modules/btpad/flash_bank.c          | 45 +++++++++++++++++++++++
+ modxo_modules/flashrom/flashrom.c         | 14 ++++---
+ modxo_modules/lpc_mapper/handlers/flash.c |  3 ++
+ 9 files changed, 122 insertions(+), 8 deletions(-)
+ create mode 100644 modxo/flash_lock.c
+ create mode 100644 modxo/include/modxo/flash_lock.h
+ create mode 100644 modxo_modules/btpad/flash_bank.c
+
+diff --git a/modxo/CMakeLists.txt b/modxo/CMakeLists.txt
+index 3d664e6..96bc3c5 100644
+--- a/modxo/CMakeLists.txt
++++ b/modxo/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ 
+-add_library(modxo STATIC ${CMAKE_CURRENT_LIST_DIR}/modxo.c ${CMAKE_CURRENT_LIST_DIR}/modxo_queue.c)
++add_library(modxo STATIC ${CMAKE_CURRENT_LIST_DIR}/modxo.c ${CMAKE_CURRENT_LIST_DIR}/modxo_queue.c ${CMAKE_CURRENT_LIST_DIR}/flash_lock.c)
+ 
+ target_include_directories(modxo PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+ target_include_directories(modxo PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
+diff --git a/modxo/config/config_nvm.c b/modxo/config/config_nvm.c
+index 98c11eb..66e7c88 100644
+--- a/modxo/config/config_nvm.c
++++ b/modxo/config/config_nvm.c
+@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include <modxo/lpc_interface.h>
+ #include <modxo/config_nvm.h>
++#include <modxo/flash_lock.h>
+ #include <string.h>
+ 
+ #define NVM_FLASH_OFFSET 0x3E000
+@@ -263,11 +264,13 @@ void config_nvm_poll()
+     if(save_config)
+     {
+         int page_no;
++        uint32_t ints = modxo_flash_lock();
+         //Save it after the last valid config
+         page_no = look_last_config();
+         page_no = look_next_empty_page(page_no);
+ 
+         nvm_save_page(page_no);
++        modxo_flash_unlock(ints);
+         save_config=false;
+     }
+ }
+diff --git a/modxo/flash_lock.c b/modxo/flash_lock.c
+new file mode 100644
+index 0000000..1555051
+--- /dev/null
++++ b/modxo/flash_lock.c
+@@ -0,0 +1,32 @@
++#include <modxo/flash_lock.h>
++#include <hardware/sync.h>
++#include <pico/mutex.h>
++
++auto_init_recursive_mutex(flash_mutex);
++
++void modxo_flash_enter(void)
++{
++    recursive_mutex_enter_blocking(&flash_mutex);
++}
++
++void modxo_flash_exit(void)
++{
++    recursive_mutex_exit(&flash_mutex);
++}
++
++uint32_t modxo_flash_lock(void)
++{
++    while (true)
++    {
++        uint32_t interrupts = save_and_disable_interrupts();
++        if (recursive_mutex_try_enter(&flash_mutex, NULL)) return interrupts;
++        restore_interrupts(interrupts);
++        tight_loop_contents();
++    }
++}
++
++void modxo_flash_unlock(uint32_t interrupts)
++{
++    recursive_mutex_exit(&flash_mutex);
++    restore_interrupts(interrupts);
++}
+diff --git a/modxo/include/modxo/flash_lock.h b/modxo/include/modxo/flash_lock.h
+new file mode 100644
+index 0000000..4ad725c
+--- /dev/null
++++ b/modxo/include/modxo/flash_lock.h
+@@ -0,0 +1,19 @@
++#pragma once
++/* One user of the flash chip at a time.
++ *
++ * Core 1 erases and programs flash for the Xbox; on boards with Bluetooth core 0
++ * also reads it (the pairing store, the radio's firmware) and writes it (the
++ * pairing store). An access from one core while the other has the chip out of XIP
++ * mode reads garbage and can spoil the erase or program under way.
++ *
++ * Not covered: core 1's LPC memory reads, which cannot wait for a lock. */
++#include <stdint.h>
++
++// Core 0. Leaves interrupts alone; may be nested.
++void modxo_flash_enter(void);
++void modxo_flash_exit(void);
++
++/* Core 1. Waits with interrupts on, so the Xbox is still served, and returns with
++ * them off: its LPC interrupt must not run from flash meanwhile. */
++uint32_t modxo_flash_lock(void);
++void modxo_flash_unlock(uint32_t interrupts);
+diff --git a/modxo_modules/btpad/CMakeLists.txt b/modxo_modules/btpad/CMakeLists.txt
+index 5a15dc1..bfa90f5 100644
+--- a/modxo_modules/btpad/CMakeLists.txt
++++ b/modxo_modules/btpad/CMakeLists.txt
+@@ -6,6 +6,7 @@ endif()
+ add_library(btpad STATIC
+     ${CMAKE_CURRENT_LIST_DIR}/btpad.c
+     ${CMAKE_CURRENT_LIST_DIR}/bthost.c
++    ${CMAKE_CURRENT_LIST_DIR}/flash_bank.c
+ )
+ # btpad_mailbox.h is shared with the Cerbios plugin, in the whiplash tree
+ # (build.sh checks this tree out at modxo/build/src).
+@@ -20,6 +21,9 @@ target_link_libraries(btpad PUBLIC
+     pico_btstack_cyw43
+ )
+ 
++# the pairing store takes the flash lock (flash_bank.c)
++target_link_options(btpad PUBLIC -Wl,--wrap=pico_flash_bank_instance)
++
+ # BTstack for size, not speed: Modxo is copy_to_ram, and with LE its code at
+ # -O3 neither fits Modxo's 248 KB of flash nor RAM. Radio work is not hot.
+ foreach(lib pico_btstack_base pico_btstack_ble pico_btstack_classic)
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index fba7862..3dbc1d0 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -21,6 +21,7 @@
+ #include "btstack.h"
+ #include "hci_dump_embedded_stdout.h"
+ #include "btpad.h"
++#include <modxo/flash_lock.h>
+ 
+ extern volatile bool superio_serial_enabled;  // modxo_modules/superio (uart_16550.h)
+ 
+@@ -1113,7 +1114,10 @@ bool bthost_start(void)
+      * claimed.) */
+     for (uint sm = 0; sm < 3; sm++)
+         if (!pio_sm_is_claimed(pio1, sm)) pio_sm_claim(pio1, sm);
+-    if (cyw43_arch_init()) {
++    modxo_flash_enter();  // the radio's firmware is read from flash
++    int failed = cyw43_arch_init();
++    modxo_flash_exit();
++    if (failed) {
+         btpad_log("cyw43_arch_init failed");
+         return false;
+     }
+@@ -1158,7 +1162,9 @@ bool bthost_start(void)
+ #ifdef BTPAD_HCI_DUMP
+     hci_dump_init(hci_dump_embedded_stdout_get_instance());
+ #endif
++    modxo_flash_enter();  // loads the Bluetooth firmware, from flash too
+     hci_power_control(HCI_POWER_ON);
++    modxo_flash_exit();
+     return true;
+ }
+ 
+diff --git a/modxo_modules/btpad/flash_bank.c b/modxo_modules/btpad/flash_bank.c
+new file mode 100644
+index 0000000..fc282f2
+--- /dev/null
++++ b/modxo_modules/btpad/flash_bank.c
+@@ -0,0 +1,45 @@
++/* BTstack's pairing store, with the flash lock around every access: the SDK's own
++ * reads flash directly and counts on core 1 leaving the chip alone, but core 1
++ * erases and programs it for the Xbox. Linked in with --wrap (CMakeLists.txt). */
++#include <modxo.h>
++#include <modxo/flash_lock.h>
++#include <pico/btstack_flash_bank.h>
++
++const hal_flash_bank_t *__real_pico_flash_bank_instance(void);
++const hal_flash_bank_t *__wrap_pico_flash_bank_instance(void);
++
++static const hal_flash_bank_t *sdk;
++
++static uint32_t get_size(void *context) { return sdk->get_size(context); }
++static uint32_t get_alignment(void *context) { return sdk->get_alignment(context); }
++
++static void erase(void *context, int bank)
++{
++    modxo_flash_enter();
++    sdk->erase(context, bank);
++    reset_flash_speed();
++    modxo_flash_exit();
++}
++
++static void read(void *context, int bank, uint32_t offset, uint8_t *buffer, uint32_t size)
++{
++    modxo_flash_enter();
++    sdk->read(context, bank, offset, buffer, size);
++    modxo_flash_exit();
++}
++
++static void write(void *context, int bank, uint32_t offset, const uint8_t *data, uint32_t size)
++{
++    modxo_flash_enter();
++    sdk->write(context, bank, offset, data, size);
++    reset_flash_speed();
++    modxo_flash_exit();
++}
++
++static const hal_flash_bank_t locked = { get_size, get_alignment, erase, read, write };
++
++const hal_flash_bank_t *__wrap_pico_flash_bank_instance(void)
++{
++    sdk = __real_pico_flash_bank_instance();
++    return &locked;
++}
+diff --git a/modxo_modules/flashrom/flashrom.c b/modxo_modules/flashrom/flashrom.c
+index d600ee6..d512ce6 100644
+--- a/modxo_modules/flashrom/flashrom.c
++++ b/modxo_modules/flashrom/flashrom.c
+@@ -39,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #endif
+ #include <hardware/sync.h>
+ #include <hardware/flash.h>
++#include <modxo/flash_lock.h>
+ 
+ #define MODXO_BANK_BOOTLOADER 0x01
+ #define STORAGE_CMD_TOTAL_BYTES 8
+@@ -168,6 +169,7 @@ static void powerup(void)
+ static void init(void)
+ {
+     powerup();
++    get_flash_size(); // asks the chip: now, not in an LPC interrupt while core 0 may be using it
+     lpc_interface_set_callback(LPC_OP_MEM_READ, flashrom_memread_handler);
+     lpc_interface_set_callback(LPC_OP_MEM_WRITE, flashrom_memwrite_handler);
+ 
+@@ -179,33 +181,33 @@ static void init(void)
+ static void program_sector(uint8_t sector_number)
+ {
+     uint32_t flash_offset;
+-    uint32_t ints = save_and_disable_interrupts(); // Add this
++    uint32_t ints = modxo_flash_lock();
+     uint8_t size = (mmc_register >> 6);
+     uint32_t bank_size = 1 << (18 + size);
+     uint8_t bank_number = mmc_register & 0x3F;
+     flash_offset = bank_size * bank_number + sector_number * FLASH_WRITE_PAGE_SIZE;
+ #if MODXO_BT
+-    if (flash_offset >= BTPAD_FLASH_RESERVED) { restore_interrupts(ints); return; } // the radio firmware and pairings
++    if (flash_offset >= BTPAD_FLASH_RESERVED) { modxo_flash_unlock(ints); return; } // the radio firmware and pairings
+ #endif
+     flash_range_program(flash_offset, flash_write_buffer, FLASH_WRITE_PAGE_SIZE);
+-    restore_interrupts(ints); // Add this
+     reset_flash_speed();
++    modxo_flash_unlock(ints);
+ }
+ 
+ static void erase_sector(uint8_t sector_number)
+ {
+     uint32_t flash_offset;
+-    uint32_t ints = save_and_disable_interrupts(); // Add this
++    uint32_t ints = modxo_flash_lock();
+     uint8_t size = (mmc_register >> 6);
+     uint32_t bank_size = 1 << (18 + size);
+     uint8_t bank_number = mmc_register & 0x3F;
+     flash_offset = bank_size * bank_number + sector_number * FLASH_WRITE_PAGE_SIZE;
+ #if MODXO_BT
+-    if (flash_offset >= BTPAD_FLASH_RESERVED) { restore_interrupts(ints); return; } // the radio firmware and pairings
++    if (flash_offset >= BTPAD_FLASH_RESERVED) { modxo_flash_unlock(ints); return; } // the radio firmware and pairings
+ #endif
+     flash_range_erase(flash_offset, FLASH_WRITE_PAGE_SIZE);
+-    restore_interrupts(ints); // Add this
+     reset_flash_speed();
++    modxo_flash_unlock(ints);
+ }
+ 
+ static void set_mmc(uint8_t data)
+diff --git a/modxo_modules/lpc_mapper/handlers/flash.c b/modxo_modules/lpc_mapper/handlers/flash.c
+index 49f65ce..a9a556b 100644
+--- a/modxo_modules/lpc_mapper/handlers/flash.c
++++ b/modxo_modules/lpc_mapper/handlers/flash.c
+@@ -3,6 +3,7 @@
+ //      via flash_do_cmd()
+ 
+ #include "hardware/flash.h"
++#include <modxo/flash_lock.h>
+ #include <string.h>
+ #include <lpc_mapper.h>
+ 
+@@ -54,8 +55,10 @@ uint8_t flash_handler_control_set(uint8_t cmd, uint8_t data) {
+ 	case FLASH_CMD_SEND_TXBUF:
+ 		size_t sz = min(mapper->length, FLASH_BUFFERS_SIZE);
+ 		if(data) sz = min(data, sz);
++		uint32_t ints = modxo_flash_lock();
+ 		flash_do_cmd(flash_txbuf[current_mapper_id], flash_rxbuf[current_mapper_id], sz);
+ 		reset_flash_speed();
++		modxo_flash_unlock(ints);
+ 		break;
+ 	}
+ 

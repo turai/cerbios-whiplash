@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) build
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/xvblade PREFIX=/usr
+	rm -rf $(CURDIR)/debian/xvblade/usr/share/licenses
+
+override_dh_auto_test:
+	cargo test --release --locked --offline
+
+override_dh_auto_clean:
+	rm -rf target debian/cargo-home
+
+# The unit is enabled by the admin after editing /etc/xvblade.conf.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start

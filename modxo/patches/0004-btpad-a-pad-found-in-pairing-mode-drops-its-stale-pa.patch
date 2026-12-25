@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:31:15 +0100
+Subject: [PATCH] btpad: a pad found in pairing mode drops its stale pairing
+ (re-pair after pairing elsewhere)
+
+---
+ modxo_modules/btpad/bthost.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 491b2cc..3df4478 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -706,6 +706,16 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+             if (conns[i].used && !bd_addr_cmp(conns[i].addr, addr)) return;
+         if (connecting) break;
+         btpad_log("found pad %s (class %06lx), connecting", bd_addr_to_str(addr), (unsigned long)cod);
++        /* Found by inquiry = in pairing mode (Create + PS): it wants a new pairing.
++         * A key we still hold is stale if it paired elsewhere since (then it
++         * refused our old key, we found it again, and so on until it gave up;
++         * 2026-12-17), so it goes first. */
++        link_key_t old_key;
++        link_key_type_t old_type;
++        if (gap_get_link_key_for_bd_addr(addr, old_key, &old_type)) {
++            gap_drop_link_key_for_bd_addr(addr);
++            btpad_log("%s: in pairing mode, its old pairing dropped", bd_addr_to_str(addr));
++        }
+         gap_inquiry_stop();
+         uint16_t cid;
+         connecting = true;
+@@ -772,8 +782,11 @@ static void hci_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+         break;
+     }
+     case HCI_EVENT_AUTHENTICATION_COMPLETE:
+-        if (hci_event_authentication_complete_get_status(packet))
++        if (hci_event_authentication_complete_get_status(packet)) {
++            // 05 authentication failure, 06 key missing: the pad no longer has our key (paired elsewhere).
++            // Logged; the next pairing-mode find drops ours.
+             btpad_log("authentication failed (%02x)", hci_event_authentication_complete_get_status(packet));
++        }
+         break;
+     case HCI_EVENT_ENCRYPTION_CHANGE:
+         if (hci_event_encryption_change_get_status(packet))

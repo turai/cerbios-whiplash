@@ -1,0 +1,6 @@
+# what the box (osd.c) uses of the overlay's code: the dash's font, triangles, files, the log
+-Os -ffunction-sections -DLOG_NAME="perf"
+../overlay/font.c
+../overlay/screen.c
+../overlay/files.c
+../overlay/log.c

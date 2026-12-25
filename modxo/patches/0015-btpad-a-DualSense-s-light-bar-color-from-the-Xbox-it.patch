@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:56:34 +0100
+Subject: [PATCH] btpad: a DualSense's light bar color from the Xbox; its light
+ is released after the pad's own animation
+
+---
+ modxo_modules/btpad/bthost.c | 34 +++++++++++++++++++++++++++++-----
+ modxo_modules/btpad/btpad.c  | 24 ++++++++++++++++++++++++
+ modxo_modules/btpad/btpad.h  |  1 +
+ 3 files changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index e1ed05f..83b8b38 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -50,6 +50,7 @@ typedef struct {
+     bool want;            // LE: a rumble not yet sent (hids_client takes one write at a time)
+     uint8_t want_left, want_right;
+     bool full_reports;   // DualSense sends report 0x31 (asked for with feature report 5)
++    bool intro_over;     // DualSense: its own light animation after connecting has ended (LIGHT_INTRO)
+     uint8_t setup;        // DualSense output: 0 release its light bar, 1 player LEDs, 2 done
+     uint8_t out_seq;
+     uint16_t cid;
+@@ -59,8 +60,10 @@ typedef struct {
+     uint8_t audio;        // BTPAD_AUDIO_* as the pad last reported
+     uint8_t audio_counter;  // the sound reports' own count
+     bool mic_sent, light_sent;  // what the pad was last told
++    int32_t colour_sent;  // its light bar's: btpad_light()
+     uint8_t route_sent;   // sound routing last sent: 0 none, 1 headphones, 2 speaker
+     uint32_t last_out_ms, rumble_ms;
++    uint8_t out_gap_ms;   // more than the usual 4 ms after that output (LIGHT_GAP_MS)
+     uint32_t asked_ms;    // feature report 5 last asked for
+     uint8_t asks;
+     uint8_t seen[BTPAD_SNAPSHOT];  // the last snapshot, for activity
+@@ -71,6 +74,14 @@ typedef struct {
+ } Conn;
+ static Conn conns[BTPAD_PADS];  // by player slot
+ 
++/* A DualSense plays a blue animation when it connects, and a release of its
++ * light bar sent meanwhile does nothing: the bar then stays blue whatever
++ * colour is set. SDL waits for the pad's own clock (sensor timestamp, 1/3 us)
++ * to pass this. BTstack also holds one report at a time, in our buffer: the
++ * next one too soon replaces it unsent, so the lights' get time to go out. */
++#define LIGHT_INTRO 10200000u
++#define LIGHT_GAP_MS 50
++
+ /* Turning a pad off the way DS4Windows does: the host drops the link and
+  * the pad powers down. On PS + Options held for SLEEP_COMBO_MS, or after
+  * sleep_idle_ms (BTPAD_CMD_IDLE) with no button press or stick move. */
+@@ -290,6 +301,8 @@ static void ds5_input(int slot, Conn *c, const uint8_t *report, uint16_t len)
+         c->full_reports = true;
+         sony_to_snapshot(report + 3, 7, 4, report[3 + 52], s);
+         uint8_t jack = report[3 + 53], audio = BTPAD_AUDIO_DUALSENSE;
++        const uint8_t *clock = report + 3 + 27;
++        if ((clock[0] | clock[1] << 8 | clock[2] << 16 | (uint32_t)clock[3] << 24) >= LIGHT_INTRO) c->intro_over = true;
+         if (jack & 0x01) audio |= BTPAD_AUDIO_HEADPHONES;
+         if (jack & 0x02) audio |= BTPAD_AUDIO_HEADSET_MIC;
+         if (report[3 + 9] & 0x04) audio |= BTPAD_AUDIO_MUTE_BUTTON;  // the third button byte
+@@ -445,7 +458,8 @@ static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
+         u[3] = small;
+         u[4] = big;
+     } else if (what == 1) {
+-        u[39] = 0x02;
++        u[2] = 0x08;  // as SDL releases it
++        u[39] = 0x02;  // as Linux does
+         u[42] = 0x02;
+     } else if (what == 3) {
+         u[2] = 0x01;
+@@ -465,7 +479,7 @@ static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
+     } else {
+         u[2] = 0x14;
+         u[44] = leds[slot];
+-        for (int i = 0; i < 3; i++) u[45 + i] = colours[slot][i];
++        for (int i = 0; i < 3; i++) u[45 + i] = c->colour_sent < 0 ? colours[slot][i] : (uint8_t)(c->colour_sent >> (16 - 8 * i));
+     }
+     static const uint8_t a2 = 0xA2;
+     uint32_t crc = ~crc32_bytes(crc32_bytes(0xFFFFFFFFu, &a2, 1), o, 74);
+@@ -1445,12 +1459,16 @@ void bthost_poll(void)
+         }
+         /* One output at a time (hid_host keeps a single report waiting for
+          * the radio), 4 ms apart: setup, then microphone on/off, the mute
+-         * light, sound (a frame each ~10.7 ms) and rumble (10 ms apart). */
+-        if (now - c->last_out_ms < 4) continue;
++         * light, the light bar, sound (a frame each ~10.7 ms) and rumble (10 ms apart). */
++        if (now - c->last_out_ms < (c->out_gap_ms ? c->out_gap_ms : 4)) continue;
++        c->out_gap_ms = 0;
+         uint8_t left, right, frame[BTPAD_SPEAKER_FRAME];
+         bool mic = btpad_mic_wanted(i), light = btpad_mute_light(i);
+-        if (c->setup < 2) {
++        int32_t colour = btpad_light(i);
++        if (c->setup < 2 && c->intro_over) {
++            c->colour_sent = colour;
+             ds5_output(i, c, c->setup + 1, 0, 0);
++            c->out_gap_ms = LIGHT_GAP_MS;
+             if (++c->setup == 2) btpad_log("player %d: lights set (after %d feature report asks)", i + 1, c->asks);
+         } else if (mic != c->mic_sent) {
+             c->mic_sent = mic;
+@@ -1464,6 +1482,12 @@ void bthost_poll(void)
+         } else if (light != c->light_sent) {
+             c->light_sent = light;
+             ds5_output(i, c, 3, light, 0);
++        } else if (c->setup == 2 && colour != c->colour_sent) {
++            c->colour_sent = colour;
++            ds5_output(i, c, 2, 0, 0);
++            c->out_gap_ms = LIGHT_GAP_MS;
++            if (colour < 0) btpad_log("player %d: light bar its own", i + 1);
++            else btpad_log("player %d: light bar %06lx", i + 1, (unsigned long)colour);
+         } else if (btpad_speaker_take(i, frame)) {
+             ds5_speaker(c, frame);
+         } else if (now - c->rumble_ms >= 10 && btpad_rumble_take(i, &left, &right)) {
+diff --git a/modxo_modules/btpad/btpad.c b/modxo_modules/btpad/btpad.c
+index 67d9e06..d92751b 100644
+--- a/modxo_modules/btpad/btpad.c
++++ b/modxo_modules/btpad/btpad.c
+@@ -32,6 +32,12 @@ static uint8_t rumble_pad, rumble_left;            // core 1
+ static uint16_t rumble_seq[BTPAD_PADS];            // core 1
+ static uint32_t rumble_taken[BTPAD_PADS];          // core 0
+ 
++// Light bars, written by core 1: LIGHT_SET | 0xRRGGBB in one store, 0 for the player's own colour.
++#define LIGHT_SET 0x01000000u
++static volatile uint32_t lights[BTPAD_PADS];
++static uint8_t light_pad, light_count;             // core 1
++static uint32_t light_part;                        // core 1
++
+ // Commands, core 1 to core 0; log text, core 0 to core 1.
+ static volatile uint8_t cmd_ring[8];
+ static volatile uint8_t cmd_head, cmd_tail;
+@@ -69,6 +75,12 @@ bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right)
+     return true;
+ }
+ 
++int32_t btpad_light(int pad)
++{
++    uint32_t v = lights[pad];
++    return v & LIGHT_SET ? (int32_t)(v & 0xFFFFFF) : -1;
++}
++
+ void btpad_set_state(uint8_t set, uint8_t clear)
+ {
+     state = (state & ~clear) | set;
+@@ -268,6 +280,7 @@ static void port_read(uint16_t address, uint8_t *data)
+         break;
+     case BTPAD_AUDIO_STATE: *data = audio_read_state(); break;
+     case BTPAD_AUDIO_MIC: *data = audio_read_mic(); break;
++    case BTPAD_LIGHT_PAD: *data = 1; break;
+     default: *data = 0xFF; break;
+     }
+ }
+@@ -285,6 +298,17 @@ static void port_write(uint16_t address, uint8_t *data)
+         break;
+     case BTPAD_AUDIO_STATE: audio_command(v); break;
+     case BTPAD_AUDIO_SPEAKER: audio_write_speaker(v); break;
++    case BTPAD_LIGHT_PAD:
++        light_pad = v & (BTPAD_PADS - 1);
++        light_count = 0;
++        light_part = 0;
++        if (v & BTPAD_LIGHT_OWN) lights[light_pad] = 0;
++        break;
++    case BTPAD_LIGHT:
++        if (light_count >= 3) break;
++        light_part = light_part << 8 | v;
++        if (++light_count == 3) lights[light_pad] = LIGHT_SET | light_part;
++        break;
+     case BTPAD_RUMBLE_LEFT: rumble_left = v; break;
+     case BTPAD_RUMBLE_RIGHT: {
+         uint16_t seq = ++rumble_seq[rumble_pad];
+diff --git a/modxo_modules/btpad/btpad.h b/modxo_modules/btpad/btpad.h
+index a6f324f..2b04925 100644
+--- a/modxo_modules/btpad/btpad.h
++++ b/modxo_modules/btpad/btpad.h
+@@ -18,6 +18,7 @@ void btpad_absent(int pad);
+ void btpad_set_connecting(bool on);  // a pad is being connected
+ void btpad_radio_state(void);  // into the log: the radio chip's buffer indexes and flags
+ void btpad_radio_dead(void);  // resets the Pico (does not return)
++int32_t btpad_light(int pad);  // the light bar's 0xRRGGBB as the Xbox set it; -1: the player's own
+ bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right);  // true: changed since the last take
+ void btpad_log(const char *format, ...);  // a line to USB stdio and the mailbox's LOG port
+ void btpad_set_state(uint8_t set, uint8_t clear);

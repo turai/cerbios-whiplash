@@ -1,0 +1,49 @@
+0x80067000   100 insns  calls HalReadWritePCISpace,HalRequestSoftwareInterrupt
+0x800671c0   133 insns  calls MmDbgAllocateMemory,MmDbgFreeMemory,NtClose,NtOpenFile,NtQueryInformationFile,NtReadFile; strings "xbdm"
+0x8006736a    33 insns  calls DbgPrint,FscSetCacheSize,KeBugCheck; strings "Welcome to Cerbios v3.1.0
+"
+0x8006752b    62 insns  calls HalReadWritePCISpace
+0x800675b8    44 insns  calls HalReadWritePCISpace
+0x80067636   409 insns  calls AvGetSavedDataAddress,AvSetSavedDataAddress,ExAllocatePool,ExFreePool,ExQueryNonVolatileSetting,ExSaveNonVolatileSetting,HalReadWritePCISpace,HalWriteSMBusValue,KeBugCheckEx,KeStallExecutionProcessor,MmFreeContiguousMemory; cfg+0xb4
+0x80067c9d    25 insns  strings "FALSE" | "TRUE"
+0x80067cdc    72 insns  calls ExAllocatePool,ExFreePool
+0x80067d7b    61 insns  strings "D:\" | "DVD-ROM:\" | "\Device\CdRom0\"
+0x80067e46    72 insns  calls NtClose,NtOpenFile,NtQueryInformationFile,NtReadFile,RtlInitAnsiString; strings "\Device\Harddisk0\Partition1\Cerbios\cerbios.ini"
+0x80067ef9   590 insns  strings "ADVCPUSUPPORT" | "APPLYTITLEPATCHES" | "AVCHECK" | "BLOCKDASHUPDATE" | "BOOTANIMPATH" | "CPUMPLLCOEFF" | "DASHPATH" | "DASHPATH1" | "DEBUG" | "DISABLELIMITMEM" | "DRIVESETUP" | "ENABLESCREENSHOTS" | "FANSPEED" | "FORCE480P" | "FORCEFFILTER" | "FORCEVGA" | "FRONTLED" | "IGRCYCLE" | "IGRDASH" | "IGRFULL" | "IGRGAME" | "IGRMASTERPORT" | "IGRSCREEN" | "IGRSHUTDOWN" | "INAPPLCDENABLE" | "LCDBUS" | "LCDI2CADDR" | "LCDPROTO" | "NVPLLCOEFF" | "OVERCLOCKING" | "OVERRIDEFAN" | "READONLYC" | "RESETONEJECT" | "RTCENABLE" | "SCREENSHOTHDD" | "SCREENSHOTPART" | "TUDATAREDIR" | "TUDATAREDIRHDD" | "TUDATAREDIRPART" | "UDMAMODEMASTER" | "UDMAMODESLAVE" | "XONLINEDASHREDIR" | "XTALFREQ"
+0x80068764    66 insns  calls ExAllocatePool,ExFreePool
+0x800689f7   226 insns  calls MmIsAddressValid
+0x8006917c   193 insns  calls KeQueryPerformanceFrequency; strings "D3D"
+0x800693c2    19 insns  calls MmIsAddressValid
+0x80069403    90 insns  strings ".text" | "CXBE0"
+0x8006951e    34 insns  calls KeQueryPerformanceFrequency
+0x80069585    22 insns  calls NtOpenFile,RtlInitAnsiString
+0x800695cb    76 insns  calls IoCreateSymbolicLink,IoDeleteSymbolicLink,RtlInitAnsiString; strings "-= Cerbios v3.1.0 =-" | "CPU:" | "FPS:" | "LCD-E:\" | "LCD-F:\" | "MEM:" | "\Device\Harddisk0\Partition6"
+0x800696d5    21 insns  calls NtClose,PsCreateSystemThread
+0x8006975a    64 insns  calls HalRequestSoftwareInterrupt,KeRaiseIrqlToDpcLevel,KeWaitForSingleObject,KfLowerIrql; cfg+0x28
+0x80069817    11 insns  calls HalWriteSMBusValue
+0x80069836    41 insns  calls HalEnableSystemInterrupt
+0x800698de    91 insns  calls KeBugCheck,KeBugCheckEx,KeSetPriorityThread,KfLowerIrql,KfRaiseIrql,MmCreateKernelStack
+0x80069a33    30 insns  calls KeInitializeDpc
+0x80069a91    42 insns  calls KeRaiseIrqlToDpcLevel,KfLowerIrql,MmGetPhysicalAddress
+0x80069b14    79 insns  calls AvGetSavedDataAddress,MmAllocateContiguousMemoryEx,MmFreeContiguousMemory,MmGetPhysicalAddress,MmPersistContiguousMemory,MmQueryAllocationSize
+0x80069bdb     6 insns  calls KeRaiseIrqlToDpcLevel
+0x80069bfa    27 insns  calls NtClose,NtCreateDirectoryObject,ObReferenceObjectByHandle
+0x80069cbe    24 insns  calls KeInitializeDpc,NtClose,PsCreateSystemThread
+0x80069d26    39 insns  calls HalReturnToFirmware,HalWriteSMCScratchRegister
+0x80069db1    58 insns  calls HalGetInterruptVector,KeConnectInterrupt,KeInitializeDeviceQueue,KeInitializeDpc,KeInitializeInterrupt,KeInitializeTimerEx,MmGetPhysicalAddress
+0x80069ebe   124 insns  calls NtClose,NtOpenFile,NtQueryVolumeInformationFile,NtReadFile
+0x8006a020    11 insns  calls IoCreateSymbolicLink
+0x8006a04b   269 insns  calls IoCreateDevice,NtClose,ObCreateObject,ObInsertObject
+0x8006a3b7    64 insns  calls IoCreateDevice,IoCreateSymbolicLink
+0x8006a47e    40 insns  calls IoCreateDevice,IoCreateSymbolicLink
+0x8006a4fb   157 insns  calls IoCreateDevice,IoCreateSymbolicLink,NtClose,ObReferenceObjectByHandle,RtlInitAnsiString,ord361
+0x8006a6d4   101 insns  calls IoCreateDevice,IoCreateSymbolicLink,NtClose,NtCreateDirectoryObject
+0x8006a85a    48 insns  calls RtlEqualUnicodeString,RtlInitUnicodeString
+0x8006a8cb    61 insns  calls ExfInterlockedInsertTailList,RtlInitAnsiString,RtlInitUnicodeString
+0x8006a9a9    24 insns  calls XcHMAC
+0x8006aa27   390 insns  calls ExAllocatePoolWithTag,ExFreePool,HalWriteSMBusValue,NtAllocateVirtualMemory,NtClose,NtFreeVirtualMemory,NtReadFile,RtlFreeUnicodeString; strings "\Device\CdRom0\"
+0x8006af59    65 insns  calls NtClose,NtOpenFile,NtReadFile
+0x8006afff    77 insns  calls HalReturnToFirmware
+0x8006b0dd    31 insns  calls MmAllocateContiguousMemory,MmPersistContiguousMemory
+0x8006b140   165 insns  calls HalReadSMCTrayState,IoCreateSymbolicLink,IoDeleteSymbolicLink,MmFreeContiguousMemory
+0x8006b34f   126 insns  calls KfLowerIrql,KfRaiseIrql,MmDbgAllocateMemory,MmDbgFreeMemory,MmFreeContiguousMemory,MmGetPhysicalAddress,MmPersistContiguousMemory

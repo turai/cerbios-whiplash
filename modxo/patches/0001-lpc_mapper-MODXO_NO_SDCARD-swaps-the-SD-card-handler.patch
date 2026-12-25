@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:16:40 +0100
+Subject: [PATCH] lpc_mapper: MODXO_NO_SDCARD swaps the SD card handler for a
+ no-card stub
+
+For boards without a slot that need the RAM (copy_to_ram keeps all code there).
+The stub answers every SD request at once with an error: PrometheOS polls each
+reply until it is ready, so with no handler at all its Launch Bank menu hung.
+---
+ modxo_modules/lpc_mapper/CMakeLists.txt       |  8 ++-
+ .../lpc_mapper/handlers/sdcard_stub.c         | 58 +++++++++++++++++++
+ 2 files changed, 64 insertions(+), 2 deletions(-)
+ create mode 100644 modxo_modules/lpc_mapper/handlers/sdcard_stub.c
+
+diff --git a/modxo_modules/lpc_mapper/CMakeLists.txt b/modxo_modules/lpc_mapper/CMakeLists.txt
+index 314e48b..23589ba 100644
+--- a/modxo_modules/lpc_mapper/CMakeLists.txt
++++ b/modxo_modules/lpc_mapper/CMakeLists.txt
+@@ -25,8 +25,12 @@ target_sources(${LIB_NAME} PRIVATE
+     handlers/int_ram.c
+     handlers/echo.c
+     handlers/heap.c
+-    handlers/sdcard.c
+-    handlers/sdconfig.c
+     handlers/expansion.c
+     handlers/flash.c
+ )
++if(MODXO_NO_SDCARD)
++    # no SD card code: a stub that answers "no card" (PrometheOS waits for every SD reply)
++    target_sources(${LIB_NAME} PRIVATE handlers/sdcard_stub.c)
++else()
++    target_sources(${LIB_NAME} PRIVATE handlers/sdcard.c handlers/sdconfig.c)
++endif()
+diff --git a/modxo_modules/lpc_mapper/handlers/sdcard_stub.c b/modxo_modules/lpc_mapper/handlers/sdcard_stub.c
+new file mode 100644
+index 0000000..52e69e9
+--- /dev/null
++++ b/modxo_modules/lpc_mapper/handlers/sdcard_stub.c
+@@ -0,0 +1,58 @@
++/* The SD card handler for boards built without SD card support
++ * (MODXO_NO_SDCARD): the same entry points as sdcard.c, answering "no card".
++ *
++ * PrometheOS asks an SD request, then polls its READY response until it reads
++ * 1 (sdcard::wait_ready, no timeout): every READY here is 1 at once and every
++ * RESULT is SDCARD_FILE_RESULT_ERROR, so it gives up on the card instead of
++ * waiting forever (which froze its Launch Bank menu, mounting "SDCARD"). */
++#include <stdbool.h>
++#include <stdint.h>
++#include <lpc_mapper.h>
++
++#define RESULT_ERROR 2  // SDCARD_FILE_RESULT_ERROR
++
++// sdcard.c's SDCARD_COMMAND_RESPONSE_*_READY and *_RESULT numbers
++static bool is_ready(uint8_t cmd)
++{
++    switch (cmd) {
++    case 2: case 6: case 10: case 13: case 22: case 29: case 34: case 38: case 42: case 47: case 50: case 53:
++        return true;
++    }
++    return false;
++}
++
++static bool is_result(uint8_t cmd)
++{
++    switch (cmd) {
++    case 3: case 7: case 11: case 14: case 23: case 30: case 35: case 39: case 43: case 48: case 51: case 54:
++        return true;
++    }
++    return false;
++}
++
++bool sdcard_memread_handler(uint32_t addr, uint8_t *data, uint8_t mapper_id)
++{
++    (void)addr; (void)mapper_id;
++    *data = 0xFF;
++    return true;
++}
++
++bool sdcard_memwrite_handler(uint32_t addr, uint8_t *data, uint8_t mapper_id)
++{
++    (void)addr; (void)data; (void)mapper_id;
++    return true;
++}
++
++uint8_t sdcard_handler_control(uint8_t cmd, uint8_t data, bool is_read)
++{
++    (void)data;
++    if (!is_read) return 0;
++    if (is_ready(cmd)) return 1;
++    if (is_result(cmd)) return RESULT_ERROR;
++    return 0;
++}
++
++void sdcard_handler_poll() {}
++void sdcard_handler_powerup() {}
++void sdcard_handler_shutdown() {}
++void sdcard_handler_init() {}

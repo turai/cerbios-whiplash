@@ -1,0 +1,17 @@
+Source: xvblade
+Section: net
+Priority: optional
+Maintainer: xvblade maintainers <xvblade@localhost>
+Build-Depends: debhelper-compat (= 13), cargo, rustc
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: xvblade
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: ATA-over-Ethernet server exporting ISO files to an Xbox
+ Read-only AoE v1 target that exports every *.iso in a directory as its own
+ device, for netiso on a Cerbios Xbox. The AoE config string of each target
+ is its file name, so the console can list and pick images by name.
+ .
+ Configure /etc/xvblade.conf, then: systemctl enable --now xvblade

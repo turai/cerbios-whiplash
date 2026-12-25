@@ -1,0 +1,25 @@
+{
+  "name": "netbrowse",
+  "defaultConfiguration": "Release",
+  "configurations": {
+    "Release": {
+      "configuration": "release",
+      "sources": ["main.cpp", "kernel.cpp"],
+      "libraries": ["libxapi.lib", "libd3d8.lib", "libxgraphics.lib", "libkernel.lib", "libc.lib", "libcpp.lib", "libcompat.lib"],
+      "createIso": false,
+      "imageBuild": {
+        "stackSize": 65536,
+        "noLogo": true,
+        "debug": false,
+        "noLibWarn": true,
+        "limitMemory": false,
+        "dontModifyHardDisk": false,
+        "dontMountUtilityDrive": true,
+        "testId": "0x4E490001",
+        "testName": "netiso",
+        "testVersion": "1"
+      },
+      "outputDir": "out"
+    }
+  }
+}

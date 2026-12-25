@@ -1,0 +1,12 @@
+*.o
+*.obj
+*.core
+apps/netstats/*.log
+build/
+out/
+packer/packer
+packer/lzx_test
+res/
+# BIOS images are not distributed
+*.bin
+__pycache__

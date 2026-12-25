@@ -1,0 +1,21 @@
+# CELT from the libopus submodule (opus/, tag v1.5.2, unpatched), fixed point.
+# Line 1: flags; then the sources, relative to this directory (plugins/build.sh).
+-DFIXED_POINT -DOPUS_BUILD -DDISABLE_FLOAT_API -DVAR_ARRAYS -w -Ivoicepad/opus/include -Ivoicepad/opus/celt
+opus/celt/bands.c
+opus/celt/celt.c
+opus/celt/celt_decoder.c
+opus/celt/celt_encoder.c
+opus/celt/celt_lpc.c
+opus/celt/cwrs.c
+opus/celt/entcode.c
+opus/celt/entdec.c
+opus/celt/entenc.c
+opus/celt/kiss_fft.c
+opus/celt/laplace.c
+opus/celt/mathops.c
+opus/celt/mdct.c
+opus/celt/modes.c
+opus/celt/pitch.c
+opus/celt/quant_bands.c
+opus/celt/rate.c
+opus/celt/vq.c

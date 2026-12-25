@@ -1,0 +1,48 @@
+diff --git a/src/hci.c b/src/hci.c
+index f2cb0ed..47e4bbf 100644
+--- a/src/hci.c
++++ b/src/hci.c
+@@ -5833,6 +5833,16 @@ void gap_local_bd_addr(bd_addr_t address_buffer){
+ }
+ 
+ #ifdef ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL
++// btpad: the credits for all packets read since the last call go in one command, not one command per packet: both
++// times the CYW43439 went silent (2026-12-22, 2026-12-23) about 30 of them lay unread, after a 27 ms pause of its own.
++static bool hci_host_credits_due;
++void hci_host_credits_send(void){
++    if (hci_stack->host_completed_packets == 0) return;
++    hci_host_credits_due = true;
++    hci_run();
++    hci_host_credits_due = false;
++}
++
+ static void hci_host_num_completed_packets(void){
+ 
+     // create packet manually as arrays are not supported and num_commands should not get reduced
+@@ -7670,7 +7680,8 @@ static void hci_run(void){
+ #ifdef ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL
+     // send host num completed packets next as they don't require num_cmd_packets > 0
+     if (!hci_can_send_command_packet_transport()) return;
+-    if (hci_stack->host_completed_packets){
++    // btpad: only from hci_host_credits_send
++    if (hci_stack->host_completed_packets && hci_host_credits_due){
+         hci_host_num_completed_packets();        
+         return;
+     }
+diff --git a/src/hci.h b/src/hci.h
+index 1d4ce49..3830b41 100644
+--- a/src/hci.h
++++ b/src/hci.h
+@@ -1444,6 +1444,12 @@ int  hci_power_control(HCI_POWER_MODE power_mode);
+  */
+ void hci_close(void);
+ 
++/**
++ * @brief btpad: send the Host Number Of Completed Packets due, for all packets at once. Call after each poll:
++ * nothing else sends them (ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL)
++ */
++void hci_host_credits_send(void);
++
+ 
+ // Callback registration
+ 

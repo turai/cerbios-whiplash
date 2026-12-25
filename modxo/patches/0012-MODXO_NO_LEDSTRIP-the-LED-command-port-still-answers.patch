@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:45:35 +0100
+Subject: [PATCH] MODXO_NO_LEDSTRIP: the LED command port still answers ready;
+ ports without a handler read 0xFF
+
+PrometheOS waits for a nonzero LED command port before every color, several times per saved setting. Nothing answered, so it read uninitialised data.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modxo/lpc/lpc_interface.c |  2 +-
+ src/main.c                | 22 ++++++++++++++++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/modxo/lpc/lpc_interface.c b/modxo/lpc/lpc_interface.c
+index 080b766..ed31aae 100644
+--- a/modxo/lpc/lpc_interface.c
++++ b/modxo/lpc/lpc_interface.c
+@@ -138,7 +138,7 @@ static void pio_custom_init(PIO pio, uint sm, uint offset, bool lframe_cancel)
+ static void lpc_read_handler(uint8_t sm)
+ {
+     register uint32_t address, shifted, pushed;
+-    uint8_t result_data;
++    uint8_t result_data = 0xFF; // no handler for this port: as an empty bus reads
+     address = _pio->rxf[sm];
+     pushed = _pio->rxf[sm];
+ 
+diff --git a/src/main.c b/src/main.c
+index ecb40ad..a8ab707 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -190,6 +190,26 @@ void modxo_init_interrupts_core1() {
+     irq_set_enabled(IO_IRQ_BANK0, true);
+ }
+ 
++#if MODXO_NO_LEDSTRIP
++/* No LED strips in this build, but software still waits for them: PrometheOS reads
++ * the command port until it is nonzero (all strips updated) before every color. */
++static void no_ledstrip_read(uint16_t address, uint8_t *data)
++{
++    *data = address == MODXO_REGISTER_LED_COMMAND ? 1 : 0;
++}
++
++static void no_ledstrip_write(uint16_t address, uint8_t *data)
++{
++}
++
++static void no_ledstrip_init(void)
++{
++    lpc_interface_add_io_handler(MODXO_REGISTER_LED_COMMAND, 0xFFFE, no_ledstrip_read, no_ledstrip_write);
++}
++
++static MODXO_TASK no_ledstrip_hdlr = { .init = no_ledstrip_init };
++#endif
++
+ void register_handlers()
+ {
+     modxo_register_handler(&flashrom_hdlr);
+@@ -200,6 +220,8 @@ void register_handlers()
+     modxo_register_handler(&config_nvm_hdlr);
+ #if !MODXO_NO_LEDSTRIP
+     modxo_register_handler(&ws2812_hdlr);
++#else
++    modxo_register_handler(&no_ledstrip_hdlr);
+ #endif
+     if(MODXO_VARIANT != MODXO_VARIANT_R3MUX) {
+         modxo_register_handler(&serirq_hdlr);

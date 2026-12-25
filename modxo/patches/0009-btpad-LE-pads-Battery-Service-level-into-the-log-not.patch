@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:01:22 +0100
+Subject: [PATCH] btpad: LE pads' Battery Service level into the log (notified;
+ one client per pad, fits since the LED strips and LCD are out)
+
+---
+ modxo_modules/btpad/bthost.c         | 35 ++++++++++++++++++++++++++++
+ modxo_modules/btpad/btstack_config.h |  1 +
+ 2 files changed, 36 insertions(+)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 17e83a6..a08250e 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -655,6 +655,8 @@ static void le_done(void)
+     le.handle = HCI_CON_HANDLE_INVALID;
+ }
+ 
++static void battery_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size);
++
+ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
+ {
+     (void)channel; (void)size;
+@@ -674,6 +676,9 @@ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+         hci_con_handle_t handle = le.handle;
+         le_done();
+         connected(true, gattservice_subevent_hid_service_connected_get_hids_cid(packet), handle, le.addr);
++        uint16_t bas_cid;
++        uint8_t bst = battery_service_client_connect(handle, battery_event, 60000, &bas_cid);
++        if (bst) btpad_log("battery_service_client_connect: error %02x", bst);
+         break;
+     }
+     case GATTSERVICE_SUBEVENT_HID_SERVICE_DISCONNECTED: {
+@@ -705,6 +710,35 @@ static void gatt_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
+     }
+ }
+ 
++/* Battery Service (0x180F) of an LE pad: logged for now (does the Series
++ * pad have one, how fine, notified or polled). */
++static void battery_event(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
++{
++    (void)channel; (void)size;
++    if ((type != HCI_EVENT_PACKET && type != HCI_EVENT_GATTSERVICE_META) ||
++        hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META)
++        return;
++    switch (hci_event_gattservice_meta_get_subevent_code(packet)) {
++    case GATTSERVICE_SUBEVENT_BATTERY_SERVICE_CONNECTED:
++        btpad_log("battery service: status %02x, %d found, polled bitmap %02x",
++                  gattservice_subevent_battery_service_connected_get_status(packet),
++                  gattservice_subevent_battery_service_connected_get_num_instances(packet),
++                  gattservice_subevent_battery_service_connected_get_poll_bitmap(packet));
++        break;
++    case GATTSERVICE_SUBEVENT_BATTERY_SERVICE_LEVEL: {
++        static int last = -1;
++        int level = gattservice_subevent_battery_service_level_get_level(packet);
++        uint8_t st = gattservice_subevent_battery_service_level_get_att_status(packet);
++        if (st || level != last)
++            btpad_log("battery: %d%% (status %02x)", level, st);
++        if (!st) last = level;
++        break;
++    }
++    default:
++        break;
++    }
++}
++
+ static void le_encrypted(hci_con_handle_t handle)
+ {
+     uint16_t cid;
+@@ -1002,6 +1036,7 @@ bool bthost_start(void)
+     sm_add_event_handler(&sm_cb);
+     gatt_client_init();
+     hids_client_init(hids_descriptors, sizeof hids_descriptors);
++    battery_service_client_init();
+     static const char name[] = "Xbox Modxo";
+     att_db_util_init();
+     att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS);
+diff --git a/modxo_modules/btpad/btstack_config.h b/modxo_modules/btpad/btstack_config.h
+index 4de7743..e01c10f 100644
+--- a/modxo_modules/btpad/btstack_config.h
++++ b/modxo_modules/btpad/btstack_config.h
+@@ -37,6 +37,7 @@
+ #define MAX_NR_BNEP_CHANNELS 0
+ #define MAX_NR_GATT_CLIENTS 4
+ #define MAX_NR_HIDS_CLIENTS 4
++#define MAX_NR_BATTERY_SERVICE_CLIENTS 4
+ #define MAX_NR_WHITELIST_ENTRIES 1
+ #define MAX_NR_SM_LOOKUP_ENTRIES 3
+ #define MAX_ATT_DB_SIZE 64   // our own tiny GATT server: Generic Access, Generic Attribute

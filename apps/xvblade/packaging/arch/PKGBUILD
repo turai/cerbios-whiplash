@@ -1,0 +1,37 @@
+# Builds from this checkout: cd packaging/arch && makepkg -si
+pkgname=xvblade
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Read-only ATA-over-Ethernet server exporting ISO files for netiso on a Cerbios Xbox"
+arch=('x86_64' 'aarch64' 'armv7h')
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo')
+backup=('etc/xvblade.conf')
+options=('!lto')
+source=()
+
+prepare() {
+    rm -rf "$pkgname-$pkgver" && mkdir "$pkgname-$pkgver"
+    tar -C "$startdir/../.." --exclude=./target --exclude=./packaging/arch -cf - . | tar -C "$pkgname-$pkgver" -xf -
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+    make build
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --release --locked --offline
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make install DESTDIR="$pkgdir" PREFIX=/usr
+}

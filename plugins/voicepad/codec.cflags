@@ -1,0 +1,1 @@
+-DFIXED_POINT -DOPUS_BUILD -DDISABLE_FLOAT_API -DVAR_ARRAYS -Ivoicepad/opus/include -Ivoicepad/opus/celt

@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:32:44 +0100
+Subject: [PATCH] btpad: DualSense sound over Bluetooth (microphone frames in,
+ speaker frames out, mute light) through the mailbox's AUDIO ports
+
+---
+ modxo_modules/btpad/bthost.c | 118 ++++++++++++++++++++++++++++++++---
+ modxo_modules/btpad/btpad.c  | 116 ++++++++++++++++++++++++++++++++++
+ modxo_modules/btpad/btpad.h  |   7 +++
+ 3 files changed, 234 insertions(+), 7 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 3df4478..23e4faa 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -51,7 +51,12 @@ typedef struct {
+     uint16_t cid;
+     bd_addr_t addr;
+     uint8_t out[78];      // the output report being sent (BTstack sends from here)
+-    uint32_t last_out_ms;
++    uint8_t aout[398];    // the sound report being sent (0x32 microphone on/off, 0x36 output)
++    uint8_t audio;        // BTPAD_AUDIO_* as the pad last reported
++    uint8_t audio_counter;  // the sound reports' own count
++    bool mic_sent, light_sent;  // what the pad was last told
++    uint8_t route_sent;   // sound routing last sent: 0 none, 1 headphones, 2 speaker
++    uint32_t last_out_ms, rumble_ms;
+     uint32_t asked_ms;    // feature report 5 last asked for
+     uint8_t asks;
+     uint8_t seen[BTPAD_SNAPSHOT];  // the last snapshot, for activity
+@@ -262,13 +267,32 @@ static bool moved(const uint8_t *a, const uint8_t *b)
+ 
+ static void snapshot_in(int slot, Conn *c, const uint8_t *s);
+ 
++#define DS5_MIC_FRAME 71
++
+ static void ds5_input(int slot, Conn *c, const uint8_t *report, uint16_t len)
+ {
+     uint8_t s[BTPAD_SNAPSHOT];
+-    if (len >= 2 + 54 && report[1] == 0x31) {
+-        // 0x31: A1 31 tag, then USB report 1's fields from LX (battery at USB 53)
++    if (len >= 3 && report[1] == 0x31 && (report[2] & 0x02)) {
++        /* 0x31 with tag bit 1: a microphone frame instead of the pad's state
++         * (once asked for with report 0x32), Opus from report byte 4 on, 71
++         * bytes (DS5Dongle). Never read as buttons. */
++        if (len >= 4 + DS5_MIC_FRAME) btpad_mic_frame(slot, report + 4, DS5_MIC_FRAME);
++        return;
++    }
++    if (len >= 2 + 55 && report[1] == 0x31) {
++        // 0x31: A1 31 tag, then USB report 1's fields from LX (battery at USB 53, jack at 54)
+         c->full_reports = true;
+         sony_to_snapshot(report + 3, 7, 4, report[3 + 52], s);
++        uint8_t jack = report[3 + 53], audio = BTPAD_AUDIO_DUALSENSE;
++        if (jack & 0x01) audio |= BTPAD_AUDIO_HEADPHONES;
++        if (jack & 0x02) audio |= BTPAD_AUDIO_HEADSET_MIC;
++        if (report[3 + 9] & 0x04) audio |= BTPAD_AUDIO_MUTE_BUTTON;  // the third button byte
++        if (audio != c->audio) {
++            if ((audio ^ c->audio) & (BTPAD_AUDIO_HEADPHONES | BTPAD_AUDIO_HEADSET_MIC))
++                btpad_log("player %d: jack %s", slot + 1, audio & BTPAD_AUDIO_HEADSET_MIC ? "headset" : audio & BTPAD_AUDIO_HEADPHONES ? "headphones" : "empty");
++            c->audio = audio;
++            btpad_audio_state(slot, audio);
++        }
+     } else if (len >= 2 + 9 && report[1] == 0x01 && !c->full_reports) {
+         // the short report before feature report 5 was read: the DualShock 4's layout
+         sony_to_snapshot(report + 2, 4, 7, -1, s);
+@@ -397,7 +421,7 @@ static uint32_t crc32_bytes(uint32_t crc, const uint8_t *p, int n)
+ /* Bluetooth output report 0x31 (78 bytes): 31, seq << 4, 10, then the 47
+  * bytes of USB report 2 after its id (usbpad's ds5_output), CRC32 over
+  * A2 31 ... in the last four. what: 0 rumble, 1 release the light bar, 2
+- * player LEDs and colour. */
++ * player LEDs and colour, 3 the mute light (small: on), 4 sound setup. */
+ static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
+ {
+     static const uint8_t leds[4] = { 0x04, 0x0A, 0x15, 0x1B };
+@@ -416,6 +440,21 @@ static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
+     } else if (what == 1) {
+         u[39] = 0x02;
+         u[42] = 0x02;
++    } else if (what == 3) {
++        u[2] = 0x01;
++        u[9] = small ? 1 : 0;
++    } else if (what == 4) {
++        /* sound setup (small: headphones in): as usbpad sends a USB DualSense,
++         * plus the headphone volume, which USB sets through its audio class */
++        u[1] = 0x80 | 0x10;   // audio control, headphone volume
++        u[5] = 0x70;
++        u[8] = small ? 0x00 : 0x30;  // output to the headphones (L, R), else the speaker (R)
++        if (!small) {
++            u[1] |= 0x20;     // speaker volume
++            u[6] = 0x64;
++            u[2] = 0x80;      // audio control 2: speaker preamp
++            u[38] = 0x02;
++        }
+     } else {
+         u[2] = 0x14;
+         u[44] = leds[slot];
+@@ -428,6 +467,51 @@ static void ds5_output(int slot, Conn *c, int what, uint8_t small, uint8_t big)
+     c->last_out_ms = now_ms();
+ }
+ 
++
++/* The sound reports (DS5Dongle's layout), sent from c->aout with the same
++ * A2-seeded CRC32 in their last four bytes. */
++static void ds5_crc_send(Conn *c, uint8_t id, int len)
++{
++    static const uint8_t a2 = 0xA2;
++    uint8_t *o = c->aout;
++    uint32_t crc = ~crc32_bytes(crc32_bytes(0xFFFFFFFFu, &a2, 1), o, len - 4);
++    o[len - 4] = (uint8_t)crc; o[len - 3] = (uint8_t)(crc >> 8); o[len - 2] = (uint8_t)(crc >> 16); o[len - 1] = (uint8_t)(crc >> 24);
++    hid_host_send_report(c->cid, id, o + 1, (uint16_t)(len - 1));
++    c->last_out_ms = now_ms();
++}
++
++// 0x32 (142 bytes): the microphone on (its frames then come as tagged 0x31s) or off
++static void ds5_mic(Conn *c, bool on)
++{
++    uint8_t *o = c->aout;
++    memset(o, 0, 142);
++    o[0] = 0x32;
++    o[1] = (uint8_t)(c->out_seq++ << 4);
++    o[2] = 0x91;
++    o[3] = 0x01;
++    o[4] = on ? 0x03 : 0x02;
++    ds5_crc_send(c, 0x32, 142);
++}
++
++// 0x36 (398 bytes): one 10 ms Opus frame (48 kHz stereo, 200 bytes) for the headphones, else the speaker
++static void ds5_speaker(Conn *c, const uint8_t *frame)
++{
++    uint8_t *o = c->aout;
++    memset(o, 0, 398);
++    o[0] = 0x36;
++    o[1] = (uint8_t)(c->out_seq++ << 4);
++    o[2] = 0x91;
++    o[3] = 0x07;
++    o[4] = c->mic_sent ? 0xFF : 0xFE;
++    for (int i = 5; i <= 9; i++) o[i] = 48;
++    o[10] = c->audio_counter++;
++    o[11] = 0x92;
++    o[12] = 64;               // 13..76: the haptics' samples, silent
++    o[77] = c->audio & BTPAD_AUDIO_HEADPHONES ? 0x96 : 0x93;
++    o[78] = BTPAD_SPEAKER_FRAME;
++    memcpy(o + 79, frame, BTPAD_SPEAKER_FRAME);
++    ds5_crc_send(c, 0x36, 398);
++}
+ // --- BTstack events ---
+ 
+ // cid: Classic hid_host's; LE: hids_client's, on the link handle.
+@@ -1056,13 +1140,33 @@ void bthost_poll(void)
+             }
+             continue;
+         }
+-        if (now - c->last_out_ms < 10) continue;  // one output in flight at a time, roughly
+-        uint8_t left, right;
++        /* One output at a time (hid_host keeps a single report waiting for
++         * the radio), 4 ms apart: setup, then microphone on/off, the mute
++         * light, sound (a frame each ~10.7 ms) and rumble (10 ms apart). */
++        if (now - c->last_out_ms < 4) continue;
++        uint8_t left, right, frame[BTPAD_SPEAKER_FRAME];
++        bool mic = btpad_mic_wanted(i), light = btpad_mute_light(i);
+         if (c->setup < 2) {
+             ds5_output(i, c, c->setup + 1, 0, 0);
+             if (++c->setup == 2) btpad_log("player %d: lights set (after %d feature report asks)", i + 1, c->asks);
++        } else if (mic != c->mic_sent) {
++            c->mic_sent = mic;
++            ds5_mic(c, mic);
++            btpad_log("player %d: microphone %s", i + 1, mic ? "on" : "off");
++        } else if (mic && c->route_sent != (c->audio & BTPAD_AUDIO_HEADPHONES ? 1 : 2)) {
++            // sound in use (voicepad turns the microphone on with it): volume and routing, again on a jack change
++            c->route_sent = c->audio & BTPAD_AUDIO_HEADPHONES ? 1 : 2;
++            ds5_output(i, c, 4, c->route_sent == 1, 0);
++            btpad_log("player %d: sound to the %s", i + 1, c->route_sent == 1 ? "headphones" : "speaker");
++        } else if (light != c->light_sent) {
++            c->light_sent = light;
++            ds5_output(i, c, 3, light, 0);
++        } else if (btpad_speaker_take(i, frame)) {
++            ds5_speaker(c, frame);
++        } else if (now - c->rumble_ms >= 10 && btpad_rumble_take(i, &left, &right)) {
++            ds5_output(i, c, 0, right, left);
++            c->rumble_ms = now;
+         }
+-        else if (btpad_rumble_take(i, &left, &right)) ds5_output(i, c, 0, right, left);
+     }
+     // LE: a connect attempt or a setup that hangs is given up; scanning follows the state
+     if (le.busy && le.handle == HCI_CON_HANDLE_INVALID && now - le.since > LE_CONNECT_MS) {
+diff --git a/modxo_modules/btpad/btpad.c b/modxo_modules/btpad/btpad.c
+index fdea1b4..1383e95 100644
+--- a/modxo_modules/btpad/btpad.c
++++ b/modxo_modules/btpad/btpad.c
+@@ -56,6 +56,7 @@ void btpad_absent(int pad)
+ {
+     static const uint8_t none[BTPAD_SNAPSHOT];
+     btpad_publish(pad, none);
++    btpad_audio_state(pad, 0);  // no pad, no sound
+ }
+ 
+ bool btpad_rumble_take(int pad, uint8_t *left, uint8_t *right)
+@@ -107,6 +108,112 @@ void btpad_log(const char *format, ...)
+     }
+ }
+ 
++// --- sound: the DualSense's microphone and output frames (btpad_mailbox.h) ---
++
++/* Microphone frames: core 0 adds (bthost.c), core 1 hands them to the Xbox.
++ * Output frames: core 1 fills them from the Xbox, core 0 sends them. Each
++ * ring has one writer per index; a full one drops what comes. */
++#define MIC_FRAMES 4
++#define SPEAKER_FRAMES 3
++typedef struct {
++    volatile uint8_t state;                        // BTPAD_AUDIO_*, core 0
++    volatile bool mic_wanted, light;               // core 1 (the Xbox's commands)
++    uint8_t mic[MIC_FRAMES][1 + BTPAD_MIC_FRAME_MAX];  // length, bytes
++    volatile uint8_t mic_head, mic_tail;           // core 0, core 1
++    uint8_t speaker[SPEAKER_FRAMES][BTPAD_SPEAKER_FRAME];
++    volatile uint8_t speaker_head, speaker_tail;   // core 1, core 0
++} Audio;
++static Audio audio[BTPAD_PADS];
++static uint8_t audio_pad;                          // core 1: AUDIO_PAD
++static uint8_t mic_frame[1 + BTPAD_MIC_FRAME_MAX]; // core 1: the frame being read
++static uint8_t mic_pos, mic_left;                  // core 1
++static uint8_t speaker_scratch[BTPAD_SPEAKER_FRAME]; // core 1: a frame with no room
++static uint8_t speaker_pos;                        // core 1
++
++void btpad_audio_state(int pad, uint8_t state) { audio[pad].state = state; }
++
++void btpad_mic_frame(int pad, const uint8_t *frame, int length)
++{
++    Audio *a = &audio[pad];
++    if (!a->mic_wanted || length > BTPAD_MIC_FRAME_MAX) return;
++    uint8_t h = a->mic_head;
++    if ((uint8_t)(h - a->mic_tail) >= MIC_FRAMES) return;
++    uint8_t *f = a->mic[h % MIC_FRAMES];
++    f[0] = (uint8_t)length;
++    memcpy(f + 1, frame, length);
++    __dmb();
++    a->mic_head = h + 1;
++}
++
++bool btpad_speaker_take(int pad, uint8_t *frame)
++{
++    Audio *a = &audio[pad];
++    uint8_t t = a->speaker_tail;
++    if (t == a->speaker_head) return false;
++    __dmb();
++    memcpy(frame, a->speaker[t % SPEAKER_FRAMES], BTPAD_SPEAKER_FRAME);
++    __dmb();
++    a->speaker_tail = t + 1;
++    return true;
++}
++
++bool btpad_mic_wanted(int pad) { return audio[pad].mic_wanted; }
++bool btpad_mute_light(int pad) { return audio[pad].light; }
++
++static uint8_t audio_read_state(void)
++{
++    Audio *a = &audio[audio_pad];
++    uint8_t s = a->state & 0x0F;
++    uint8_t queued = (uint8_t)(a->speaker_head - a->speaker_tail);
++    s |= (uint8_t)((queued < SPEAKER_FRAMES ? SPEAKER_FRAMES - queued : 0) << 4);
++    if (a->mic_head != a->mic_tail) s |= BTPAD_AUDIO_MIC_WAITING;
++    return s;
++}
++
++// AUDIO_MIC: the oldest frame's length (it is taken then), then its bytes; 0 with none.
++static uint8_t audio_read_mic(void)
++{
++    if (mic_left) {
++        mic_left--;
++        return mic_frame[mic_pos++];
++    }
++    Audio *a = &audio[audio_pad];
++    uint8_t t = a->mic_tail;
++    if (t == a->mic_head) return 0;
++    __dmb();
++    memcpy(mic_frame, a->mic[t % MIC_FRAMES], sizeof mic_frame);
++    __dmb();
++    a->mic_tail = t + 1;
++    mic_pos = 1;
++    mic_left = mic_frame[0];
++    return mic_frame[0];
++}
++
++static void audio_write_speaker(uint8_t v)
++{
++    Audio *a = &audio[audio_pad];
++    uint8_t h = a->speaker_head;
++    bool room = (uint8_t)(h - a->speaker_tail) < SPEAKER_FRAMES;
++    uint8_t *f = room ? a->speaker[h % SPEAKER_FRAMES] : speaker_scratch;
++    f[speaker_pos++] = v;
++    if (speaker_pos < BTPAD_SPEAKER_FRAME) return;
++    speaker_pos = 0;
++    if (!room) return;
++    __dmb();
++    a->speaker_head = h + 1;
++}
++
++static void audio_command(uint8_t v)
++{
++    Audio *a = &audio[audio_pad];
++    switch (v) {
++    case BTPAD_AUDIO_CMD_MIC_ON: a->mic_wanted = true; break;
++    case BTPAD_AUDIO_CMD_MIC_OFF: a->mic_wanted = false; break;
++    case BTPAD_AUDIO_CMD_MUTE_LIGHT_ON: a->light = true; break;
++    case BTPAD_AUDIO_CMD_MUTE_LIGHT_OFF: a->light = false; break;
++    }
++}
++
+ // --- core 1: the ports ---
+ 
+ /* Core 1 never waits for core 0: an LPC read it holds open holds the Xbox
+@@ -155,6 +262,8 @@ static void port_read(uint16_t address, uint8_t *data)
+         *data = log_ring[log_tail];
+         log_tail = (log_tail + 1) % sizeof log_ring;
+         break;
++    case BTPAD_AUDIO_STATE: *data = audio_read_state(); break;
++    case BTPAD_AUDIO_MIC: *data = audio_read_mic(); break;
+     default: *data = 0xFF; break;
+     }
+ }
+@@ -165,6 +274,13 @@ static void port_write(uint16_t address, uint8_t *data)
+     switch (address) {
+     case BTPAD_LATCH: if (v < BTPAD_PADS) latch(v); break;
+     case BTPAD_RUMBLE_PAD: rumble_pad = v & (BTPAD_PADS - 1); break;
++    case BTPAD_AUDIO_PAD:
++        audio_pad = v & (BTPAD_PADS - 1);
++        mic_left = 0;
++        speaker_pos = 0;
++        break;
++    case BTPAD_AUDIO_STATE: audio_command(v); break;
++    case BTPAD_AUDIO_SPEAKER: audio_write_speaker(v); break;
+     case BTPAD_RUMBLE_LEFT: rumble_left = v; break;
+     case BTPAD_RUMBLE_RIGHT: {
+         uint16_t seq = ++rumble_seq[rumble_pad];
+diff --git a/modxo_modules/btpad/btpad.h b/modxo_modules/btpad/btpad.h
+index 51938dd..21a0cb2 100644
+--- a/modxo_modules/btpad/btpad.h
++++ b/modxo_modules/btpad/btpad.h
+@@ -26,3 +26,10 @@ bool bthost_start(void);
+ void bthost_poll(void);                // also waits up to a millisecond for radio work
+ void bthost_command(uint8_t command);
+ void bthost_set_idle(int minutes);  // 0: never
++
++// sound (btpad.c's rings for the Xbox, btpad_mailbox.h); core 0
++void btpad_audio_state(int pad, uint8_t state);   // BTPAD_AUDIO_* low bits, as the pad reports
++void btpad_mic_frame(int pad, const uint8_t *frame, int length);  // dropped unless the Xbox asked for the microphone
++bool btpad_speaker_take(int pad, uint8_t *frame);  // BTPAD_SPEAKER_FRAME bytes from the Xbox, if any
++bool btpad_mic_wanted(int pad);
++bool btpad_mute_light(int pad);

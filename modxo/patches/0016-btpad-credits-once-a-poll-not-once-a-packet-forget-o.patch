@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:43:46 +0100
+Subject: [PATCH] btpad: credits once a poll, not once a packet; forget one pad
+
+The radio went silent again on 2026-12-23, this time without the LE
+Connection Update blamed before. Both times a command was answered only
+after 27-29 ms and about 30 Host Number Of Completed Packets, one for every
+packet received, lay unread. They now go in one command for all packets a
+poll read (patches/btstack/0003). Cause not proven: 2 of 9 connects of the
+Series pad beside a DualSense with pairing open froze before, 0 of 11 since.
+
+BTPAD_CMD_FORGET | pad drops one connected pad's pairing and link.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modxo_modules/btpad/bthost.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index 83b8b38..2a7574a 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -1318,8 +1318,39 @@ void bthost_set_idle(int minutes)
+     else btpad_log("pads never turn off by themselves");
+ }
+ 
++// One connected pad's pairing: it has to be paired again. (Its pairing goes
++// first: a pad that comes back at once is refused.)
++static void forget(int slot)
++{
++    Conn *c = &conns[slot];
++    if (!c->used) {
++        btpad_log("player %d: no pad to forget", slot + 1);
++        return;
++    }
++    btpad_log("player %d: %s forgotten", slot + 1, bd_addr_to_str(c->addr));
++    if (c->le) {
++        // by the link: stored under the pad's identity, which may not be the address it connected with
++        int i = sm_le_device_index(c->handle), t = BD_ADDR_TYPE_UNKNOWN;
++        bd_addr_t a;
++        sm_key_t irk;
++        if (i >= 0) le_device_db_info(i, &t, a, irk);
++        if (t != BD_ADDR_TYPE_UNKNOWN) gap_delete_bonding((bd_addr_type_t)t, a);
++        else btpad_log("its pairing was not found");
++        gap_disconnect(c->handle);
++    } else {
++        gap_drop_link_key_for_bd_addr(c->addr);
++        for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
++            if (links[i].used && !bd_addr_cmp(links[i].addr, c->addr)) gap_disconnect(links[i].handle);
++    }
++    update_bonds();
++}
++
+ void bthost_command(uint8_t command)
+ {
++    if ((command & ~3) == BTPAD_CMD_FORGET) {
++        forget(command & 3);
++        return;
++    }
+     switch (command) {
+     case BTPAD_CMD_PAIR: pairing(true); break;
+     case BTPAD_CMD_PAIR_STOP: pairing(false); break;
+@@ -1424,6 +1455,7 @@ static void serial_commands(void)
+ void bthost_poll(void)
+ {
+     cyw43_arch_poll();
++    hci_host_credits_send();  // once for all the poll read (patches/btstack/0003)
+     uint32_t now = now_ms();
+     radio_check(now);
+     btpad_set_connecting(connecting || le.busy);

@@ -1,0 +1,185 @@
+# Builds everything a user needs: the plugins, the loader (module.sys) and
+# netbrowse.xbe, Modxo for the Pico W with Bluetooth pads, and for each platform
+# the packer, xvblade and xvbx.
+# Each run keeps the zips as artifacts; a pushed tag v* also makes a release.
+# No Cerbios image is used or included (docs/install.md: users patch their own).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/cerbios-*", "docs/nic-trap.md", "docs/xdk-nic-driver.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  xbox:
+    name: plugins, loader, netbrowse
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true # voicepad's opus
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x # RXDK's tools
+      - name: Install RXDK
+        run: .github/scripts/install-rxdk.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: module/build.sh
+      - run: plugins/build.sh
+      - name: Build netbrowse
+        run: ~/.local/share/rxdk/tools/Rxdk.Cli build --project-root "$PWD/apps/netbrowse"
+      - name: Collect
+        run: |
+          mkdir -p dist/plugins dist/overlay dist/netbrowse
+          cp plugins/build/*.dll dist/plugins/
+          cp plugins/overlay/pad.ovi dist/overlay/
+          cp apps/netbrowse/out/netbrowse.xbe dist/netbrowse/
+          cp module/build/module.sys dist/
+          cp plugins/voicepad/opus/COPYING dist/LICENSE-opus.txt
+          { echo "cerbios-whiplash $GITHUB_REF_NAME $GITHUB_SHA"; cat ~/.local/share/rxdk/BUILD-INFO.txt; } > dist/BUILD-INFO.txt
+          # every plugin directory with sources must have given a dll
+          for d in plugins/*/; do n=$(basename "$d"); [ "$n" = build ] || test -s "dist/plugins/$n.dll"; done
+          test -s dist/netbrowse/netbrowse.xbe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-xbox
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  modxo:
+    name: Modxo (Pico W, Bluetooth pads)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32 # build.sh takes its compilers from nixpkgs
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+      - run: modxo/build.sh official_picow
+      - name: Collect
+        run: |
+          mkdir dist
+          cp modxo/build/out/{modxo_official_picow.uf2,modxo_official_picow.bin,modxo_official_picow.txt,btpad_radio.uf2} dist/
+          src=modxo/build/src sdk=modxo/build/src/external/pico-sdk
+          cp $src/LICENSE dist/LICENSE-modxo.txt
+          cp $sdk/LICENSE.TXT dist/LICENSE-pico-sdk.txt
+          cp $sdk/lib/btstack/LICENSE dist/LICENSE-btstack.txt
+          cp $sdk/src/rp2_common/pico_btstack/LICENSE.RP dist/LICENSE-btstack-raspberry-pi.txt
+          cp $sdk/lib/cyw43-driver/LICENSE.RP dist/LICENSE-cyw43-driver.txt
+          cp $sdk/lib/tinyusb/LICENSE dist/LICENSE-tinyusb.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-modxo
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  packer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build for every platform
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1
+          ZIG="$RUNNER_TEMP/zig/bin/python3 -m ziglang" packer/cross.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-packer
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  xvblade:
+    name: xvblade (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include: # the first target is the runner's own: the tests run on it
+          - os: linux
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl=linux-x64 aarch64-unknown-linux-musl=linux-arm64
+          - os: windows
+            runner: windows-latest
+            targets: x86_64-pc-windows-msvc=windows-x64 aarch64-pc-windows-msvc=windows-arm64
+          - os: macos
+            runner: macos-latest
+            targets: aarch64-apple-darwin=macos-arm64
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/xvblade
+    env:
+      TARGETS: ${{ matrix.targets }}
+      # static binaries: any Linux (musl), no Visual C++ runtime to install on Windows
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          for t in $TARGETS; do rustup target add "${t%%=*}"; done
+      - name: Test
+        run: |
+          first=${TARGETS%% *}
+          cargo test --release --locked --target "${first%%=*}"
+      - name: Build
+        run: |
+          for t in $TARGETS; do
+            cargo build --release --locked --target "${t%%=*}"
+            mkdir -p "dist/${t##*=}"
+            for b in xvblade xvbx; do
+              f=target/${t%%=*}/release/$b
+              if [ -f "$f.exe" ]; then f=$f.exe; fi
+              cp "$f" "dist/${t##*=}/"
+            done
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-xvblade-${{ matrix.os }}
+          path: apps/xvblade/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [xbox, modxo, packer, xvblade]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+      - name: Make the zips
+        run: .github/scripts/package.sh parts release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cerbios-whiplash
+          path: release
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cerbios-whiplash
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes release/*
+        env:
+          GH_TOKEN: ${{ github.token }}

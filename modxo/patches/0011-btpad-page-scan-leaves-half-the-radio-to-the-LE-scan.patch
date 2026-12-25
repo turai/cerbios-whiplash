@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: turai <1094872+turai@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:45:35 +0100
+Subject: [PATCH] btpad: page scan leaves half the radio to the LE scan while
+ LE pads are stored
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ modxo_modules/btpad/bthost.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/modxo_modules/btpad/bthost.c b/modxo_modules/btpad/bthost.c
+index d7b9578..fba7862 100644
+--- a/modxo_modules/btpad/bthost.c
++++ b/modxo_modules/btpad/bthost.c
+@@ -572,21 +572,29 @@ static btstack_packet_callback_registration_t sm_cb;
+  * connected: one 11.25 ms window every 640 ms (~2%); another pad still connects, it just
+  * takes up to a second longer. */
+ static bool page_scan_fast = true;  // as set when the radio came up
++static bool page_scan_shared;       // fast, leaving half the radio to the LE scan
+ static void page_scan_follow(void)
+ {
+     bool fast = true;
+     for (int i = 0; i < BTPAD_PADS; i++) if (conns[i].used) fast = false;
+-    if (fast == page_scan_fast) return;
++    /* Fast page scan (40 ms of every 80, interlaced) keeps the radio busy all
++     * the time: the LE scan heard nothing at all with it, not even phones
++     * (400 s, 2026-12-21), so a Series pad turned off or with its batteries
++     * swapped was only found if its short reconnect burst landed in a gap.
++     * With LE pads stored it uses 20 ms windows, half the radio. */
++    bool shared = fast && le_device_db_count() > 0;
++    if (fast == page_scan_fast && shared == page_scan_shared) return;
+     page_scan_fast = fast;
++    page_scan_shared = shared;
+     if (fast) {
+-        gap_set_page_scan_activity(0x0080, 0x0040);
++        gap_set_page_scan_activity(0x0080, shared ? 0x0020 : 0x0040);
+         gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
+     } else {
+         // one 11.25 ms window: interlaced 22.5 ms windows came back to back (gaps to 48 ms)
+         gap_set_page_scan_activity(0x0400, 0x0012);
+         gap_set_page_scan_type(PAGE_SCAN_MODE_STANDARD);
+     }
+-    btpad_log("page scan %s", fast ? "fast (no pad connected)" : "light (a pad is connected)");
++    btpad_log("page scan %s", !fast ? "light (a pad is connected)" : shared ? "fast, half (no pad connected, LE pads stored)" : "fast (no pad connected)");
+ }
+ 
+ static void le_look(void)
