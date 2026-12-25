@@ -55,6 +55,7 @@ static void title_starting(void)
         known[known_count++].created = created(thread);
     }
     KfLowerIrql(irql);
+    clock_hook();
 }
 
 static bool is_known(PKTHREAD thread)
@@ -84,12 +85,13 @@ static void suspend_title(void)
  * Whole 32 ms only: the clock interrupt checks timer list KeTickCount & 31
  * each millisecond (kernel 0x8002123C), so the lists stay on time; the
  * expiry DPC (0x800217AE) takes a step back as "scan all 32". Interrupt and
- * system time (the kernel's timers, the clock) are not touched; QPC/rdtsc
- * titles still see the pause. */
+ * system time (the kernel's timers, the clock) are not touched. The
+ * performance counter: clock.c. */
 static void hide_pause(u32 paused_at)
 {
     u32 back = (KeTickCount - paused_at) & ~31u;
     if (back) __asm__ volatile("lock subl %1, %0" : "+m"(KeTickCount) : "r"(back) : "memory");
+    clock_go_on();
     note("title's tick count back %u ms", back);
 }
 
@@ -169,6 +171,18 @@ static void wait_last_flip(void)
     }
 }
 
+/* While the title runs this thread goes before all of its threads: a title that
+ * keeps the processor busy at a raised priority (Unreal Championship 2's campaign
+ * video, minutes long) left a normal one no time to see Guide. It sleeps between
+ * its looks. With the title paused it is a normal thread again, like the other
+ * plugins' the menu needs. */
+static void go_first(bool on)
+{
+    PKTHREAD self = KeGetCurrentThread();
+    KeSetPriorityThread(self, on ? LOW_REALTIME_PRIORITY : self->BasePriority);
+}
+
+// Called and left with go_first(true).
 static void open_menu(void)
 {
     if (pause_with_start) {  // let the game pause itself first (it may also mute)
@@ -185,6 +199,8 @@ static void open_menu(void)
     // run, and the menu is opened again.
     for (int left = RETRIES;; left--) {
         pause_title();
+        go_first(false);
+        clock_pause();
         sound_off();
         paused_interrupt_ms = interrupt_ms() | 1;  // never 0 (running)
         u32 paused_at = KeTickCount;
@@ -203,6 +219,7 @@ static void open_menu(void)
         if (launch_leaving()) launch_go();  // the title stays paused: its disc may be gone
         hide_pause(paused_at);
         sound_on();
+        go_first(true);
         resume_title();
         paused_interrupt_ms = 0;
         if (done) break;
@@ -213,11 +230,37 @@ static void open_menu(void)
     note("closed");
 }
 
+// The low-memory menu's pictures (menu_bake): made while the dashboard runs,
+// where memory is free, below its threads. Opening the menu goes first.
+#define BAKE_AFTER_MS 20000  // the dashboard has started and the disks are mounted
+#define BAKE_AGAIN_MS 5000
+static bool wants_menu(void) { return usb && pad_buttons(usb).open; }
+
+static void bake(void)
+{
+    static u32 next;
+    static bool done;
+    if (done) return;
+    if (!next) next = KeTickCount + BAKE_AFTER_MS;
+    if ((int)(KeTickCount - next) < 0 || disk_mounting()) return;
+    if (!launch_in_dashboard()) {
+        done = true;
+        return;
+    }
+    go_first(false);
+    LONG before = KeSetBasePriorityThread(KeGetCurrentThread(), -2);
+    done = !menu_bake(wants_menu);
+    KeSetBasePriorityThread(KeGetCurrentThread(), before);
+    go_first(true);
+    next = KeTickCount + BAKE_AGAIN_MS;
+}
+
 static VOID NTAPI watch(PVOID context)
 {
     (void)context;
     u32 held = 0, gap = 0;
     bool armed = true;
+    go_first(true);
     for (;;) {
         sleep_ms(POLL_MS);
         if (!usb) {
@@ -225,6 +268,7 @@ static VOID NTAPI watch(PVOID context)
             note("usbpad found");
         }
         Buttons buttons = pad_buttons(usb);
+        if (!buttons.open) bake();
         // A held combo can flicker (xemu's Hunter mapping drops White every
         // other report): only a gap longer than GAP_POLLS starts over.
         if (!buttons.open) {
@@ -285,6 +329,7 @@ NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
         }
     }
     menu_init();
+    launch_init(info->kexport(49), info->kexport(166));  // HalReturnToFirmware, MmAllocateContiguousMemoryEx
     pause_with_start = ini_flag("OVERLAY_PAUSE_START");
     if (!titlehook_install(info, title_starting)) {
         note("unknown Cerbios build: not loaded");

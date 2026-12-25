@@ -141,7 +141,6 @@ void menu_init(void)
     // Cerbios' build check reads a string the UIX dashboard later overwrites:
     // done once at plugin start (its result is kept per file, so here).
     cerbios_supported();
-    launch_init();
     char *ini = ini_load();
     log_timing = ini_bool(ini, "OVERLAY_LOG", false);
     gpu_mode = ini_bool(ini, "OVERLAY_GPU", false);
@@ -400,9 +399,20 @@ enum { LEFT, CENTRE, RIGHT };
 static float dx(const Design *d, float x) { return d->x0 + x * d->s; }
 static float dy(const Design *d, float y) { return d->y0 + y * d->s; }
 
+// Whether text on this baseline cannot touch the buffer (a strip of the menu):
+// every glyph drawn is read from the disk's cache again.
+static Lite *lite_view(const Design *d) { return d->sink == lite_sink ? d->sink_context : NULL; }
+static bool outside(const Design *d, float y, float px)
+{
+    const Lite *l = lite_view(d);
+    if (l) return lite_hidden(l, 0, dy(d, y) - 1.2f * px, d->x0 + 1280 * d->s, dy(d, y) + 0.5f * px);
+    return !d->sink && (dy(d, y) + 0.5f * px < 0 || dy(d, y) - 1.2f * px > d->screen->height);
+}
+
 static void label_xy(const Design *d, Font *font, const char *text, float x, float y, float wide, float size, u32 argb,
                      int align)
 {
+    if (outside(d, y, size * d->s)) return;
     float px = size * d->s, pw = wide * d->s, w = align == LEFT ? 0 : text_width(font, text, pw);
     float left = dx(d, x) - (align == CENTRE ? w / 2 : align == RIGHT ? w : 0);
     if (d->sink) text_emit_xy(font, d->sink, d->sink_context, text, left, dy(d, y), pw, px, argb);
@@ -411,38 +421,98 @@ static void label_xy(const Design *d, Font *font, const char *text, float x, flo
 
 static void label(const Design *d, Font *font, const char *text, float x, float y, float size, u32 argb, int align)
 {
+    if (outside(d, y, size * d->s)) return;
     float px = size * d->s, w = align == LEFT ? 0 : text_width(font, text, px);
     float left = dx(d, x) - (align == CENTRE ? w / 2 : align == RIGHT ? w : 0);
     if (d->sink) text_emit(font, d->sink, d->sink_context, text, left, dy(d, y), px, argb);
     else text_draw(font, d->screen, text, left, dy(d, y), px, argb);
 }
 
-// A saved piece of the painted picture (design rectangle).
-typedef struct Saved { u32 x, y, w, h; u8 *pixels; } Saved;
+// A saved piece of the painted picture (design rectangle), 16 bits a pixel to
+// save memory: a 32-bit one as 565, dithered (it is dark, steps would show).
+// In memory, or in a file where that is short.
+typedef struct Saved { u32 x, y, w, h; u16 *pixels; HANDLE file; } Saved;
 
-static void save(const Design *d, Saved *saved, float x0, float y0, float x1, float y1)
+static u32 with_dither(u32 v, u32 add) { return v + add > 255 ? 255 : v + add; }
+
+static u16 to_565(u32 v, u32 x, u32 y)
+{
+    static const u8 bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    u32 t = bayer[y & 3][x & 3];
+    u32 red = with_dither(v >> 16 & 255, t / 2), green = with_dither(v >> 8 & 255, t / 4), blue = with_dither(v & 255, t / 2);
+    return (u16)((red >> 3) << 11 | (green >> 2) << 5 | blue >> 3);
+}
+
+// Which pixels a design rectangle is.
+static void place(const Design *d, Saved *saved, float x0, float y0, float x1, float y1)
 {
     const Screen *s = d->screen;
-    u32 size = s->bpp == 32 ? 4 : 2;
     int a = (int)dx(d, x0), b = (int)dy(d, y0), c = (int)dx(d, x1) + 1, e = (int)dy(d, y1) + 1;
     if (a < 0) a = 0;
     if (b < 0) b = 0;
     if (c > (int)s->width) c = s->width;
     if (e > (int)s->height) e = s->height;
     saved->x = a, saved->y = b, saved->w = c > a ? c - a : 0, saved->h = e > b ? e - b : 0;
-    saved->pixels = saved->w && saved->h ? ExAllocatePool(saved->w * saved->h * size) : NULL;
-    if (!saved->pixels) return;
-    for (u32 row = 0; row < saved->h; row++) {
-        const u8 *from = s->bits + (saved->y + row) * s->pitch + saved->x * size;
-        u8 *to = saved->pixels + row * saved->w * size;
-        for (u32 i = 0; i < saved->w * size; i++) to[i] = from[i];
+}
+
+// Its lines from top on, as they are on the screen now.
+static void take_lines(const Screen *s, const Saved *saved, u32 top, u32 lines, u16 *to)
+{
+    for (u32 y = top; y < top + lines; y++) {
+        const u8 *from = s->bits + (saved->y + y) * s->pitch;
+        for (u32 x = 0; x < saved->w; x++) {
+            if (s->bpp != 32) {
+                *to++ = ((const u16 *)from)[saved->x + x];
+                continue;
+            }
+            *to++ = to_565(((const u32 *)from)[saved->x + x], x, y);
+        }
     }
 }
+
+static void take(const Screen *s, Saved *saved)
+{
+    saved->pixels = saved->w && saved->h ? ExAllocatePool(saved->w * saved->h * 2) : NULL;
+    if (saved->pixels) take_lines(s, saved, 0, saved->h, saved->pixels);
+}
+
+static void save(const Design *d, Saved *saved, float x0, float y0, float x1, float y1)
+{
+    place(d, saved, x0, y0, x1, y1);
+    take(d->screen, saved);
+}
+
+// n pixels of the picture at (x, y), as the screen has them, into what is saved there.
+static void keep_line(const Screen *s, Saved *saved, u32 x, u32 y, const u8 *from, u32 n)
+{
+    if (y < saved->y || y >= saved->y + saved->h) return;
+    if (saved->file) {
+        u16 some[64];
+        u32 from_x = x > saved->x ? x : saved->x, end = x + n < saved->x + saved->w ? x + n : saved->x + saved->w;
+        while (from_x < end) {
+            u32 count = end - from_x < 64 ? end - from_x : 64, at = from_x - saved->x;
+            for (u32 i = 0; i < count; i++)
+                some[i] = s->bpp == 32 ? to_565(((const u32 *)from)[from_x - x + i], at + i, y - saved->y) : ((const u16 *)from)[from_x - x + i];
+            file_write(saved->file, ((y - saved->y) * saved->w + at) * 2, some, count * 2);
+            from_x += count;
+        }
+        return;
+    }
+    if (!saved->pixels) return;
+    u16 *to = saved->pixels + (y - saved->y) * saved->w;
+    for (u32 i = 0; i < n; i++) {
+        u32 at = x + i - saved->x;  // wraps to a large one on the left
+        if (at < saved->w) to[at] = s->bpp == 32 ? to_565(((const u32 *)from)[i], at, y - saved->y) : ((const u16 *)from)[i];
+    }
+}
+
+static bool kept(const Saved *saved) { return saved->pixels || saved->file; }
 
 static void forget(Saved *saved)
 {
     if (saved->pixels) ExFreePool(saved->pixels);
-    saved->pixels = NULL;
+    file_close(saved->file);
+    saved->pixels = NULL, saved->file = NULL;
 }
 
 // The mockup's selection bar: a lime band with a cut top-right corner.
@@ -456,8 +526,10 @@ static void bar(const Design *d, float y)
         d->sink(d->sink_context, b, c, e, BAR);
         return;
     }
-    screen_rect(d->screen, (u32)a[0], (u32)a[1], (u32)b[0], (u32)f[1], BAR);
-    screen_rect(d->screen, (u32)b[0], (u32)c[1], (u32)e[0], (u32)e[1], BAR);
+    // above the strip being painted: from its top (a negative float does not fit a u32)
+    u32 top = a[1] > 0 ? (u32)a[1] : 0, side = c[1] > 0 ? (u32)c[1] : 0, bottom = e[1] > 0 ? (u32)e[1] : 0;
+    screen_rect(d->screen, (u32)a[0], top, (u32)b[0], bottom, BAR);
+    screen_rect(d->screen, (u32)b[0], side, (u32)e[0], bottom, BAR);
     float corner[2] = { b[0], c[1] };
     screen_triangle(d->screen, b, c, corner, BAR);
 }
@@ -500,7 +572,11 @@ typedef struct Menu {
     Font head, body;
     Saved header, list, hint, jump;
     char letter;  // jumped to with left/right, 0: not shown
-    u8 *work;  // the largest area, for flicker-free repaints
+    Lite *lite;  // painted by the CPU over the GPU view's pictures, else NULL
+    HANDLE under;  // lite: the title's dimmed picture where the icons go, in a file
+    u32 icon;      // lite: the picture shown there
+    u8 *work;  // strip lines of the widest area, for flicker-free repaints
+    u32 strip;
     u32 tab, row, count;
     u32 top;    // the first row shown
     u32 slots;  // rows shown at once: the dash's menu buttons (GPU view), else SLOTS flat rows
@@ -582,6 +658,20 @@ static const Row *selected_row(const Menu *m) { return m->row < m->count ? &m->r
 // On the GPU view: the view (the sink's context), else NULL.
 static View *gpu_view(const Design *d) { return d->sink == view_sink ? d->sink_context : NULL; }
 
+// What is painted next lies on a menu button's face (slot, -1: flat again), or
+// on its plane around a design point.
+static void onto(const Design *d, int slot)
+{
+    if (gpu_view(d)) view_onto(gpu_view(d), slot);
+    else lite_flush(lite_view(d)), lite_onto(lite_view(d), slot);
+}
+
+static void onto_at(const Design *d, int slot, float x, float y)
+{
+    if (gpu_view(d)) view_onto_at(gpu_view(d), slot, dx(d, x), dy(d, y));
+    else lite_flush(lite_view(d)), lite_onto_at(lite_view(d), slot, dx(d, x), dy(d, y));
+}
+
 // A button pod with its letter at a design point (the centre), r in design pixels.
 // A pod and its letter, as the dash's: the heading font at 0.605 units in a
 // pod 0.49 units round (1.235 radii), its caps (0.573) centred.
@@ -592,31 +682,41 @@ static void pod(Menu *m, const Design *d, const char *letter, float x, float y, 
     label(d, &m->head, letter, x, y + size * 0.573f / 2, size, ROW_TEXT, CENTRE);
 }
 
+// Whether the menu lies on the dash's buttons: the GPU view and its pictures.
+static bool dash_look(const Menu *m, const Design *d) { return (gpu_view(d) || lite_view(d)) && m->slot[0][1] > m->slot[0][0]; }
+
+// The tab's name as the dash's "SETTINGS": the heading font at 1.3 units, 0.7
+// left of the list's text and 2.233 above its first baseline, on the buttons'
+// plane (in the first button's box; 1.26 units its height).
+static void title_place(const Menu *m, const Design *d, float *x, float *base, float *size)
+{
+    const float *s = m->slot[0];
+    float unit = s[3] / 1.26f;
+    *x = s[0] + s[3] * 0.45f - 0.7f * unit, *size = 1.3f * unit;
+    *base = s[2] + 0.2f * s[3] - 2.233f * unit + 4 / d->s;  // 4 pixels lower: the user's eye
+}
+
 static void paint_header(Menu *m, const Design *d)
 {
-    View *view = gpu_view(d);
-    bool dash = view && m->slot[0][1] > m->slot[0][0];
-    // LT/RT: there, in the dash's text colour, so they don't stand out
-    label(d, &m->head, "LT", 148, dash ? 168 : 190, 28, dash ? ROW_TEXT : TEXT, CENTRE);
-    label(d, &m->head, "RT", 836, dash ? 200 : 222, 28, dash ? ROW_TEXT : TEXT, CENTRE);
-    if (!dash) {  // the next tabs' names: no room beside the dash's header
-        label(d, &m->head, tabs[(m->tab + TABS - 1) % TABS]->name, 283, 160, 20, DIM, CENTRE);
-        label(d, &m->head, tabs[(m->tab + 1) % TABS]->name, 733, 170, 20, DIM, CENTRE);
+    bool dash = dash_look(m, d);
+    if (!lite_view(d)) {  // LT/RT: there (in its picture), in the dash's text colour, so they don't stand out
+        label(d, &m->head, "LT", 148, dash ? 168 : 190, 28, dash ? ROW_TEXT : TEXT, CENTRE);
+        label(d, &m->head, "RT", 836, dash ? 200 : 222, 28, dash ? ROW_TEXT : TEXT, CENTRE);
     }
     if (dash) {
-        // As the dash's "SETTINGS": the heading font at 1.3 units, 0.7 left
-        // of the list's text and 2.233 above its first baseline, on the
-        // buttons' plane (in the first button's box; 1.26 units its height).
-        const float *s = m->slot[0];
-        float unit = s[3] / 1.26f;
-        view_onto(view, 0);
-        label(d, &m->head, tabs[m->tab]->name, s[0] + s[3] * 0.45f - 0.7f * unit,
-              s[2] + 0.2f * s[3] - 2.233f * unit + 4 / d->s,  // 4 pixels lower: the user's eye
-              1.3f * unit, ROW_TEXT, LEFT);
-        view_onto(view, -1);
+        float x, base, size;
+        title_place(m, d, &x, &base, &size);
+        onto(d, 0);
+        label(d, &m->head, tabs[m->tab]->name, x, base, size, ROW_TEXT, LEFT);
+        onto(d, -1);
         return;
     }
-    label(d, &m->head, tabs[m->tab]->name, 488, 158, 48, LIME, CENTRE);
+    // the next tabs' names, where they fit beside this one (no room beside the dash's header)
+    const char *name = tabs[m->tab]->name, *before = tabs[(m->tab + TABS - 1) % TABS]->name, *after = tabs[(m->tab + 1) % TABS]->name;
+    float half = text_width(&m->head, name, 48 * d->s) / d->s / 2 + 12;
+    if (283 + text_width(&m->head, before, 20 * d->s) / d->s / 2 < 488 - half) label(d, &m->head, before, 283, 160, 20, DIM, CENTRE);
+    if (733 - text_width(&m->head, after, 20 * d->s) / d->s / 2 > 488 + half) label(d, &m->head, after, 733, 170, 20, DIM, CENTRE);
+    label(d, &m->head, name, 488, 158, 48, LIME, CENTRE);
 }
 
 // The dash's "more this way" chevron, at the right end of an end row.
@@ -806,7 +906,8 @@ static void row_name(Menu *m, const Design *d, const char *name, float left, con
 static void paint_list(Menu *m, const Design *d)
 {
     Window w = window(m);
-    bool dash = gpu_view(d) && m->slot[0][1] > m->slot[0][0];  // on the dash's menu buttons
+    bool dash = dash_look(m, d);  // on the dash's menu buttons
+    Lite *lite = lite_view(d);
     for (u32 k = 0, i = w.first; i < w.first + w.shown; i++, k++) {
         bool selected = i == m->row, active = m->rows[i].active;
         bool more = (i == w.first && w.up) || (i + 1 == w.first + w.shown && w.down);
@@ -817,16 +918,23 @@ static void paint_list(Menu *m, const Design *d)
             // as the dash's: XBox Book at scale 1 on a button 1.26 units tall
             // (caps 0.48 of it), the baseline 0.7 down (measured on UIX)
             float size = s[3] / 1.26f, base = s[2] + 0.2f * s[3];  // in its box: the face mapping does the perspective
-            if (active) view_slot(gpu_view(d), k, selected);
-            view_onto(gpu_view(d), (int)k);  // the text lies on its button, as the dash's 3D text
+            if (lite) {
+                const LitePicture *p = &lite_info(lite)->pictures[LITE_SLOT + 2 * k + selected];
+                if (lite_hidden(lite, p->x, p->y, p->x + p->w, p->y + p->h)) continue;  // not in this strip
+                if (active) lite_picture(lite, LITE_SLOT + 2 * k + selected);
+            } else if (active) {
+                view_slot(gpu_view(d), k, selected);
+            }
+            onto(d, (int)k);  // the text lies on its button, as the dash's 3D text
             float right = s[1] - s[3] * 0.55f;
             if (more) chevron(d, right, s[2], i == w.first && w.up), right -= s[3] * 0.6f;
             row_name(m, d, m->rows[i].name, s[0] + s[3] * 0.45f, m->rows[i].value.s, right, base, size, text);
             row_value(m, d, m->rows[i].name, s[0] + s[3] * 0.45f, m->rows[i].value.s, right, base, size, text);
-            view_onto(gpu_view(d), -1);
+            onto(d, -1);
             continue;
         }
         float y = 300 + 56 * k;
+        if (dy(d, y - 42) > d->screen->height || dy(d, y + 16) < 0) continue;  // not in this strip
         if (selected) bar(d, y);
         else if (active) outline(d, y);
         float right = more ? CHEVRON_X - 22 : 755;
@@ -940,31 +1048,36 @@ static void hint_text(Menu *m, const Design *d, const char *hint, float x, float
     }
 }
 
-static void paint_hint(Menu *m, const Design *d)
+// The pods, their letters, and what they do beside them. False: there are none.
+static bool paint_pods(Menu *m, const Design *d)
 {
     float pods[2][3];
     View *view = gpu_view(d);
-    if (view && view_buttons(view, pods)) {
-        // the frame's pods: their letters, and what they do beside them (design pixels)
-        float bx = (pods[0][0] - d->x0) / d->s, by = (pods[0][1] - d->y0) / d->s, br = pods[0][2] / d->s;
-        float ax = (pods[1][0] - d->x0) / d->s, ay = (pods[1][1] - d->y0) / d->s, ar = pods[1][2] / d->s;
-        pod(m, d, "B", bx, by, br, false);
-        pod(m, d, "A", ax, ay, ar, true);  // the dash's pods lean apart
-        // what they do, beside and a little under them: the dash's places
-        // and its squeezed body text (0.375 x 0.475 units by a 0.49 pod)
-        label_xy(d, &m->body, "BACK", bx - 1.508f * br, by + 0.882f * br, 0.765f * br, 0.969f * br, XBOX_GREEN, RIGHT);
-        label_xy(d, &m->body, "SELECT", ax + 1.363f * ar, ay + 0.847f * ar, 0.765f * ar, 0.969f * ar, XBOX_GREEN, LEFT);
-        if (selected_row(m) && selected_row(m)->hint) {
-            // as the dash's panel text: on the buttons' plane, NavType (smaller than its 1 unit, to fit)
-            bool plane = m->slot[0][1] > m->slot[0][0];
-            if (plane) view_onto_at(view, 0, dx(d, 892), dy(d, 745));
-            hint_text(m, d, selected_row(m)->hint, 892, 729, plane ? ROW_TEXT : TEXT);  // the panel's middle (measured)
-            if (plane) view_onto(view, -1);
-        }
+    if (!view || !view_buttons(view, pods)) return false;
+    float bx = (pods[0][0] - d->x0) / d->s, by = (pods[0][1] - d->y0) / d->s, br = pods[0][2] / d->s;
+    float ax = (pods[1][0] - d->x0) / d->s, ay = (pods[1][1] - d->y0) / d->s, ar = pods[1][2] / d->s;
+    pod(m, d, "B", bx, by, br, false);
+    pod(m, d, "A", ax, ay, ar, true);  // the dash's pods lean apart
+    // beside and a little under them: the dash's places
+    // and its squeezed body text (0.375 x 0.475 units by a 0.49 pod)
+    label_xy(d, &m->body, "BACK", bx - 1.508f * br, by + 0.882f * br, 0.765f * br, 0.969f * br, XBOX_GREEN, RIGHT);
+    label_xy(d, &m->body, "SELECT", ax + 1.363f * ar, ay + 0.847f * ar, 0.765f * ar, 0.969f * ar, XBOX_GREEN, LEFT);
+    return true;
+}
+
+static void paint_hint(Menu *m, const Design *d)
+{
+    const char *hint = selected_row(m) ? selected_row(m)->hint : NULL;
+    if (lite_view(d) || paint_pods(m, d)) {
+        if (!hint) return;
+        // as the dash's panel text: on the buttons' plane, NavType (smaller than its 1 unit, to fit)
+        bool plane = m->slot[0][1] > m->slot[0][0];
+        if (plane) onto_at(d, 0, 892, 745);
+        hint_text(m, d, hint, 892, 729, plane ? ROW_TEXT : TEXT);  // the panel's middle (measured)
+        if (plane) onto(d, -1);
         return;
     }
-    const char *hint = selected_row(m) && selected_row(m)->hint ? selected_row(m)->hint : "[B] back to the game";
-    hint_text(m, d, hint, 892, 737, TEXT);
+    hint_text(m, d, hint ? hint : "[B] back to the game", 892, 737, TEXT);
 }
 
 // The letter jumped to, large beside the list.
@@ -982,24 +1095,269 @@ static void paint_letter(Menu *m, const Design *d)
     else label(d, m->letter == '#' ? &m->body : &m->head, text, LETTER_X, LETTER_Y + size * 0.573f / 2, size, LIME, CENTRE);
 }
 
-/* Repaints one saved area without flicker: its saved background goes into
- * the work buffer, paint() draws there, and the finished area is copied to
- * the screen in one pass. */
+/* Repaints one saved area without flicker, a strip at a time (memory is short
+ * where this is used): its saved background goes into the work buffer, paint()
+ * draws there what falls into the strip, and it is copied to the screen. */
+#define STRIP 32       // lines
+#define SHORT_STRIP 16  // with little memory; 8 when even that is not there
 static void repaint(Menu *m, const Saved *area, void (*paint)(Menu *, const Design *))
 {
     const Screen *s = m->d.screen;
-    u32 size = s->bpp == 32 ? 4 : 2, bytes = area->w * area->h * size;
-    if (!area->pixels || !m->work) return;
-    for (u32 i = 0; i < bytes; i++) m->work[i] = area->pixels[i];
-    Screen off = { m->work, area->w * size, area->w, area->h, s->bpp };
-    Design d = m->d;
-    d.screen = &off, d.x0 -= area->x, d.y0 -= area->y;
-    paint(m, &d);
-    for (u32 row = 0; row < area->h; row++) {
-        const u8 *from = m->work + row * area->w * size;
-        u8 *to = s->bits + (area->y + row) * s->pitch + area->x * size;
-        for (u32 i = 0; i < area->w * size; i++) to[i] = from[i];
+    u32 size = s->bpp == 32 ? 4 : 2;
+    if ((!area->pixels && !area->file) || !m->work) return;
+    for (u32 top = 0; top < area->h; top += m->strip) {
+        u32 lines = area->h - top < m->strip ? area->h - top : m->strip, n = area->w * lines;
+        const u16 *from = area->file ? (const u16 *)m->work : area->pixels + top * area->w;
+        if (area->file && !file_read(area->file, top * area->w * 2, m->work, n * 2)) return;
+        for (u32 i = n; i-- > 0;) {  // backwards: from a file it spreads out in place
+            u32 v = from[i], red = v >> 11, green = v >> 5 & 63, blue = v & 31;
+            if (size == 2) ((u16 *)m->work)[i] = (u16)v;
+            else ((u32 *)m->work)[i] = 0xFF000000u | (red << 3 | red >> 2) << 16 | (green << 2 | green >> 4) << 8 | (blue << 3 | blue >> 2);
+        }
+        Screen off = { m->work, area->w * size, area->w, lines, s->bpp };
+        Design d = m->d;
+        d.screen = &off;
+        if (m->lite) {  // it moves what is drawn itself
+            d.sink = lite_sink, d.sink_context = m->lite;
+            lite_target(m->lite, &off, area->x, area->y + top);
+        } else {
+            d.x0 -= area->x, d.y0 -= area->y + top;
+        }
+        paint(m, &d);
+        if (m->lite) lite_flush(m->lite);
+        for (u32 y = 0; y < lines; y++) {
+            const u8 *line = m->work + y * area->w * size;
+            u8 *to = s->bits + (area->y + top + y) * s->pitch + area->x * size;
+            for (u32 i = 0; i < area->w * size; i++) to[i] = line[i];
+        }
     }
+}
+
+/* The low-memory menu (lite.c). Its icon changes with the tab: what lies under
+ * the icons (the title's dimmed picture) is kept in a file, and that area is put
+ * together again from it, the icon and the frame. */
+#define UNDER_FILE "\\Device\\Harddisk0\\Partition1\\Cerbios\\overlay\\under.tmp"
+
+// As take(), into a file (m->work is there already). False: not written.
+#define KEEP_FILE(name) "\\Device\\Harddisk0\\Partition1\\Cerbios\\overlay\\" name ".tmp"
+static bool take_to_file(Menu *m, Saved *saved, const char *path)
+{
+    HANDLE f = file_create(path);
+    bool ok = f && saved->w && saved->h;
+    for (u32 y = 0; ok && y < saved->h; y += m->strip) {
+        u32 lines = saved->h - y < m->strip ? saved->h - y : m->strip;
+        take_lines(m->d.screen, saved, y, lines, (u16 *)m->work);
+        ok = file_write(f, y * saved->w * 2, m->work, lines * saved->w * 2);
+    }
+    file_close(f);
+    saved->file = ok ? file_update(path) : NULL;
+    return saved->file != NULL;
+}
+
+/* The CPU paints on the title's own picture. Most titles draw all of the next one,
+ * but a loading screen may not (Unreal Championship: the menu stayed on it), so it
+ * is put back at closing: from memory if there is plenty, else from a file. */
+#define SCREEN_FILE KEEP_FILE("screen")
+#define SCREEN_SPARE_KB 2048
+#define SCREEN_CHUNK 16384
+
+static u8 *screen_kept;     // all of it, or
+static bool screen_filed;   // in the file
+
+static u32 screen_line(const Screen *s) { return s->width * (s->bpp == 32 ? 4 : 2); }
+
+static void copy_words(void *to, const void *from, u32 bytes)
+{
+    u32 n = bytes / 4;
+    __asm__ volatile("rep movsl" : "+D"(to), "+S"(from), "+c"(n) :: "memory");
+}
+
+static void keep_screen(const Screen *s)
+{
+    u32 t0 = KeTickCount, line = screen_line(s), total = line * s->height;
+    screen_filed = false;
+    screen_kept = free_kb() >= total / 1024 + SCREEN_SPARE_KB ? ExAllocatePool(total) : NULL;
+    if (screen_kept) {
+        for (u32 y = 0; y < s->height; y++) copy_words(screen_kept + y * line, s->bits + y * s->pitch, line);
+    } else {
+        u8 *chunk = ExAllocatePool(SCREEN_CHUNK);
+        HANDLE f = chunk ? file_create(SCREEN_FILE) : NULL;
+        bool ok = f != NULL;
+        for (u32 y = 0, lines = SCREEN_CHUNK / line; ok && y < s->height; y += lines) {
+            if (lines > s->height - y) lines = s->height - y;
+            for (u32 i = 0; i < lines; i++) copy_words(chunk + i * line, s->bits + (y + i) * s->pitch, line);
+            ok = file_write(f, y * line, chunk, lines * line);
+        }
+        file_close(f);
+        if (chunk) ExFreePool(chunk);
+        screen_filed = ok;
+    }
+    note("the title's picture kept %s in %u ms", screen_kept ? "in memory" : screen_filed ? "in a file" : "nowhere", KeTickCount - t0);
+}
+
+// back: false when the title does not go on.
+static void return_screen(const Screen *s, bool back)
+{
+    u32 t0 = KeTickCount, line = screen_line(s);
+    bool ok = true;
+    if (!screen_kept && !screen_filed) return;
+    if (back && screen_kept) {
+        for (u32 y = 0; y < s->height; y++) copy_words(s->bits + y * s->pitch, screen_kept + y * line, line);
+    } else if (back) {
+        u8 *chunk = ExAllocatePool(SCREEN_CHUNK);
+        HANDLE f = chunk ? file_open(SCREEN_FILE) : NULL;
+        ok = f != NULL;
+        for (u32 y = 0, lines = SCREEN_CHUNK / line; ok && y < s->height; y += lines) {
+            if (lines > s->height - y) lines = s->height - y;
+            ok = file_read(f, y * line, chunk, lines * line);
+            for (u32 i = 0; ok && i < lines; i++) copy_words(s->bits + (y + i) * s->pitch, chunk + i * line, line);
+        }
+        file_close(f);
+        if (chunk) ExFreePool(chunk);
+    }
+    if (back) screen_flush(), note("the title's picture %s in %u ms", ok ? "put back" : "not put back", KeTickCount - t0);
+    if (screen_kept) ExFreePool(screen_kept);
+    screen_kept = NULL, screen_filed = false;
+}
+
+static LitePicture icon_area(const Lite *l)  // all icons fit in it
+{
+    const LitePicture *p = &lite_info(l)->pictures[LITE_ICON];
+    u32 a[4] = { ~0u, ~0u, 0, 0 };
+    for (u32 i = 0; i < LITE_PICTURES - LITE_ICON; i++) {
+        if (!p[i].w) continue;
+        if (p[i].x < a[0]) a[0] = p[i].x;
+        if (p[i].y < a[1]) a[1] = p[i].y;
+        if (p[i].x + p[i].w > a[2]) a[2] = p[i].x + p[i].w;
+        if (p[i].y + p[i].h > a[3]) a[3] = p[i].y + p[i].h;
+    }
+    return (LitePicture){ a[0], a[1], a[2] > a[0] ? a[2] - a[0] : 0, a[3] > a[1] ? a[3] - a[1] : 0, 0 };
+}
+
+static u32 tab_icon(const Menu *m)  // a plugin's own drawing needs the GPU: the orb
+{
+    const OVERLAY_TAB *tab = tabs[m->tab]->plugin;
+    return lite_icon(m->lite, tab ? tab->icon : tabs[m->tab]->icon);
+}
+
+static void keep_under(Menu *m)
+{
+    const Screen *s = m->d.screen;
+    LitePicture a = icon_area(m->lite);
+    u32 size = s->bpp == 32 ? 4 : 2, line = a.w * size, at = 0;
+    HANDLE f = file_create(UNDER_FILE);
+    bool ok = f && a.w;
+    for (u32 y = 0; ok && y < a.h; y += m->strip) {
+        u32 lines = a.h - y < m->strip ? a.h - y : m->strip;
+        for (u32 j = 0; j < lines; j++) {
+            const u8 *from = s->bits + (a.y + y + j) * s->pitch + a.x * size;
+            for (u32 i = 0; i < line; i++) m->work[j * line + i] = from[i];
+        }
+        ok = file_write(f, at, m->work, lines * line), at += lines * line;
+    }
+    file_close(f);
+    m->under = ok ? file_open(UNDER_FILE) : NULL;
+    if (!m->under) note("the icon stays the same: %s not written", UNDER_FILE);
+}
+
+// Another tab's icon: onto the screen, and into what is kept under the menu's
+// text. Not onto the text itself: its areas are painted again after this.
+static void change_icon(Menu *m)
+{
+    u32 icon = tab_icon(m);
+    if (!m->under || icon == m->icon) return;
+    const Screen *s = m->d.screen;
+    LitePicture a = icon_area(m->lite);
+    Saved *areas[] = { &m->header, &m->list, &m->hint, &m->jump };
+    u32 size = s->bpp == 32 ? 4 : 2, line = a.w * size;
+    m->icon = icon;
+    for (u32 y = 0; y < a.h; y += m->strip) {
+        u32 lines = a.h - y < m->strip ? a.h - y : m->strip;
+        if (!file_read(m->under, y * line, m->work, lines * line)) return;
+        Screen off = { m->work, line, a.w, lines, s->bpp };
+        lite_target(m->lite, &off, a.x, a.y + y);
+        lite_picture(m->lite, icon), lite_picture(m->lite, LITE_FRAME);
+        for (u32 j = 0; j < lines; j++) {
+            u32 sy = a.y + y + j;
+            const u8 *from = m->work + j * line;
+            u8 *to = s->bits + sy * s->pitch + a.x * size;
+            for (u32 k = 0; k < 4; k++) keep_line(s, areas[k], a.x, sy, from, a.w);
+            for (u32 x = 0; x < a.w;) {
+                u32 sx = a.x + x, end = a.w;
+                bool text = false;
+                for (u32 k = 0; k < 3; k++) {  // the letter's area is empty now
+                    const Saved *t = areas[k];
+                    if (sy < t->y || sy >= t->y + t->h || sx >= t->x + t->w) continue;
+                    if (sx >= t->x) text = true, end = t->x + t->w - a.x;
+                    else if (!text && t->x - a.x < end) end = t->x - a.x;
+                    if (text) break;
+                }
+                if (end > a.w) end = a.w;
+                if (!text)
+                    for (u32 i = x * size; i < end * size; i++) to[i] = from[i];
+                x = end;
+            }
+        }
+    }
+}
+
+// The menu's own part of the pictures (view_bake), with the menu's paint.
+static Menu *baking;
+static void bake_paint(View *view, const Screen *screen)
+{
+    Menu *m = baking;
+    m->d = (Design){ screen, screen->height / 960.0f, 0, 0, view_sink, view };
+    m->d.x0 = (screen->width - 1280 * m->d.s) / 2;
+    label(&m->d, &m->head, "LT", 148, 168, 28, ROW_TEXT, CENTRE);
+    label(&m->d, &m->head, "RT", 836, 200, 28, ROW_TEXT, CENTRE);
+    paint_pods(m, &m->d);
+}
+
+// Screen sizes games use, and one that was missing (WANTED_FILE).
+#define WANTED_FILE "\\Device\\Harddisk0\\Partition1\\Cerbios\\overlay\\lite-size"
+
+bool menu_bake(bool (*stop)(void))
+{
+    static u32 tried;  // one attempt each, unless it was interrupted
+    u32 sizes[4][2] = { { 640, 480 }, { 720, 480 }, { 1280, 720 }, { 0, 0 } };
+    MM_STATISTICS memory = { .Length = sizeof memory };
+    // Only where games do without the GPU view: 64 MB, or no gpu.dll.
+    if (!sse_enabled() || !NT_SUCCESS(MmQueryStatistics(&memory))) return false;
+    if (memory.TotalPhysicalPages > 64 * 256 && gpu_mode && gpu_find()) return false;
+    HANDLE f = file_open(WANTED_FILE);
+    if (f && !file_read(f, 0, sizes[3], 8)) sizes[3][0] = 0;
+    file_close(f);
+    if (sizes[3][0] < 320 || sizes[3][0] > 1920 || sizes[3][1] < 200 || sizes[3][1] > 1080) sizes[3][0] = 0;
+    for (u32 i = 0; i < 4; i++) {
+        u32 w = sizes[i][0], h = sizes[i][1];
+        if (!w || tried & 1 << i || view_baked(w, h)) continue;
+        if (memory.AvailablePages * 4 < w * h * 4 / 1024 * 6 + 2048) continue;  // the layers, and some left for the title
+        baking = ExAllocatePool(sizeof(Menu));
+        if (!baking) return false;
+        tried |= 1 << i;
+        *baking = (Menu){ 0 };
+        if (font_open(&baking->head, FONT_HEAD) && font_open(&baking->body, FONT_BODY))
+            view_bake(w, h, bake_paint, stop);
+        font_close(&baking->head), font_close(&baking->body);
+        ExFreePool(baking);
+        if (stop()) tried &= ~(1u << i);  // the menu was opened: again later
+        return true;
+    }
+    return false;
+}
+
+u32 free_kb(void)
+{
+    MM_STATISTICS memory = { .Length = sizeof memory };
+    return NT_SUCCESS(MmQueryStatistics(&memory)) ? memory.AvailablePages * 4 : 0;
+}
+
+/* The least the GPU view takes: a screen buffer, the frame's layer (about as
+ * large), the dimmed picture at half the size, the panels' vertices, commands,
+ * an icon and a list. With less free it is not tried: opening again would not help. */
+static u32 gpu_view_kb(const Screen *s)
+{
+    return (s->pitch * s->height + s->width * s->height * 4 + s->width * s->height / 2) / 1024 + 400 + VIEW_SPARE_KB;
 }
 
 static bool same_rows(const Row *a, const Row *b, u32 n)
@@ -1021,6 +1379,72 @@ static u32 now_ms(void) { return KeTickCount; }
 static volatile bool close_asked;
 void menu_close(void) { close_asked = true; }
 
+// The area a design rectangle covers where the pictures' text plane puts it.
+static void place_onto(Menu *m, Saved *saved, float x0, float y0, float x1, float y1)
+{
+    float b[4] = { 1e9f, 1e9f, -1e9f, -1e9f };
+    for (int i = 0; i < 4; i++) {
+        float p[2] = { dx(&m->d, i & 1 ? x1 : x0), dy(&m->d, i & 2 ? y1 : y0) };
+        lite_point(m->lite, p);
+        if (p[0] < b[0]) b[0] = p[0];
+        if (p[1] < b[1]) b[1] = p[1];
+        if (p[0] > b[2]) b[2] = p[0];
+        if (p[1] > b[3]) b[3] = p[1];
+    }
+    place(&m->d, saved, (b[0] - m->d.x0) / m->d.s, b[1] / m->d.s, (b[2] - m->d.x0) / m->d.s, b[3] / m->d.s);
+}
+
+// The first picture of the low-memory menu, and what its text areas cover.
+#define SHORT_KB 1024  // with less free, the areas' backgrounds go into files
+static void save_lite(Menu *m)
+{
+    const Screen *s = m->d.screen;
+    const LiteHead *h = lite_info(m->lite);
+    LitePicture a = icon_area(m->lite);
+    bool is_short = free_kb() < SHORT_KB;
+
+    float b[4] = { 1e9f, 1e9f, -1e9f, -1e9f };  // the buttons, all of them
+    for (u32 i = LITE_SLOT; i < LITE_SLOT + 2 * h->slot_count; i++) {
+        const LitePicture *p = &h->pictures[i];
+        if (!p->w) continue;
+        if (p->x < b[0]) b[0] = p->x;
+        if (p->y < b[1]) b[1] = p->y;
+        if (p->x + p->w > b[2]) b[2] = p->x + p->w;
+        if (p->y + p->h > b[3]) b[3] = p->y + p->h;
+    }
+    float k = m->d.s, x, base, size;
+    place(&m->d, &m->list, (b[0] - m->d.x0) / k - 2, b[1] / k - 2, (b[2] - m->d.x0) / k + 2, b[3] / k + 2);
+    title_place(m, &m->d, &x, &base, &size);
+    lite_onto(m->lite, 0);
+    place_onto(m, &m->header, x - 6, base - 0.8f * size, x + 9 * size, base + 0.25f * size);
+    lite_onto_at(m->lite, 0, dx(&m->d, 892), dy(&m->d, 745));
+    place_onto(m, &m->hint, 892 - HINT_WIDTH / 2 - 8, 729 - HINT_SIZE * 1.25f, 892 + HINT_WIDTH / 2 + 8, 729 + HINT_SIZE * 1.25f);
+    lite_onto(m->lite, -1);
+    u32 widest = a.w;  // the letter's area is narrower than the icons'
+    if (m->list.w > widest) widest = m->list.w;
+    if (m->header.w > widest) widest = m->header.w;
+    if (m->hint.w > widest) widest = m->hint.w;
+    if (2 * LETTER_R * k + 8 > widest) widest = (u32)(2 * LETTER_R * k) + 8;
+    // All the painting needs, before anything is drawn: a text without its samples is not seen.
+    for (m->strip = is_short ? SHORT_STRIP : STRIP; m->strip >= 8; m->strip /= 2) {
+        m->work = ExAllocatePool(widest * m->strip * (s->bpp == 32 ? 4 : 2));
+        if (m->work && lite_reserve(m->lite, widest * m->strip)) break;
+        if (m->work) ExFreePool(m->work);
+        m->work = NULL;
+    }
+    if (!m->work) return;
+
+    if (a.w) keep_under(m);
+    lite_target(m->lite, s, 0, 0);
+    m->icon = tab_icon(m);
+    if (!lite_picture(m->lite, m->icon) || !lite_picture(m->lite, LITE_FRAME)) note("menu pictures unreadable");
+    place(&m->d, &m->jump, LETTER_X - LETTER_R - 2, LETTER_Y - LETTER_R - 2, LETTER_X + LETTER_R + 2, LETTER_Y + LETTER_R + 2);
+    if (!is_short || !take_to_file(m, &m->list, KEEP_FILE("list"))) take(s, &m->list);
+    if (!is_short || !take_to_file(m, &m->header, KEEP_FILE("header"))) take(s, &m->header);
+    if (!is_short || !take_to_file(m, &m->hint, KEEP_FILE("hint"))) take(s, &m->hint);
+    if (!is_short || !take_to_file(m, &m->jump, KEEP_FILE("jump"))) take(s, &m->jump);
+}
+
 bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
 {
     static u32 last_tab;  // where it was left, for the next open
@@ -1034,14 +1458,19 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
     choose_tabs();
     m->tab = last_tab < TABS ? last_tab : 0;
 
-    const GPU *gpu = gpu_mode ? gpu_find() : NULL;
+    u32 room = free_kb(), needed = gpu_view_kb(screen);
+    const GPU *gpu = gpu_mode && room >= needed ? gpu_find() : NULL;
+    note("%u KB free%s", room, gpu_mode && !gpu && room < needed ? ": too little for the gpu view, painted by the CPU" : "");
     View *view = gpu && sse_enabled() ? view_open(gpu, screen) : NULL;  // dims its copy of the picture
-    if (!view && gpu && sse_enabled() && may_give_up) {
+    if (!view && gpu && sse_enabled() && may_give_up && !view_short()) {
         ExFreePool(m);
         return false;
     }
+    screen_gamma_keep();
+    screen_video_stop();
+    if (!view) screen_gamma(1);
     if (view) view_noisy(view, noisy_camera);
-    else screen_dim(screen, 0, 0, screen->width, screen->height);
+    else keep_screen(screen), screen_dim(screen, 0, 0, screen->width, screen->height);
     m->slots = SLOTS;
     float px[VIEW_SLOTS][4];
     u32 buttons = view ? view_slots(view, px) : 0;
@@ -1051,26 +1480,60 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
     }
     if (buttons) m->slots = buttons;
     enter_list(m);
-    if (!view && !backdrop_draw(screen)) note("no backdrop");
+    if (!view && sse_enabled()) m->lite = lite_open(screen);
+    if (m->lite) {
+        const LiteHead *h = lite_info(m->lite);
+        m->slots = h->slot_count;
+        for (u32 i = 0; i < h->slot_count; i++) {
+            const LiteSlot *o = &h->slots[i];
+            m->slot[i][0] = (o->x0 - m->d.x0) / m->d.s, m->slot[i][1] = (o->x1 - m->d.x0) / m->d.s;
+            m->slot[i][2] = o->y / m->d.s, m->slot[i][3] = o->h / m->d.s;
+        }
+        enter_list(m);
+    } else if (!view) {
+        u32 size[2] = { screen->width, screen->height };
+        HANDLE f = file_create(WANTED_FILE);  // made on the dashboard, for the next time
+        if (f) file_write(f, 0, size, sizeof size);
+        file_close(f);
+        if (!backdrop_draw(screen)) note("no backdrop");
+    }
     bool fonts = font_open(&m->head, FONT_HEAD) && font_open(&m->body, FONT_BODY);
+    if (!fonts) note("cannot read the dash fonts");
     if (fonts && view) {
         font_cache(&m->head), font_cache(&m->body);
         fill(m);
     } else if (fonts) {
-        save(&m->d, &m->header, 100, 110, 880, 240);
-        save(&m->d, &m->list, 195, 255, 790, 300 + 56 * SLOTS - 30);
-        save(&m->d, &m->hint, 690, 695, 1095, 780);  // two lines of the hint
-        save(&m->d, &m->jump, LETTER_X - LETTER_R - 2, LETTER_Y - LETTER_R - 2, LETTER_X + LETTER_R + 2, LETTER_Y + LETTER_R + 2);
-        u32 size = screen->bpp == 32 ? 4 : 2, most = m->list.w * m->list.h;
-        if (m->header.w * m->header.h > most) most = m->header.w * m->header.h;
-        m->work = ExAllocatePool(most * size);
+        if (m->lite) {
+            save_lite(m);
+        } else {
+            save(&m->d, &m->header, 100, 110, 880, 240);
+            save(&m->d, &m->list, 195, 255, 790, 300 + 56 * SLOTS - 30);
+            save(&m->d, &m->hint, 690, 695, 1095, 780);  // two lines of the hint
+            save(&m->d, &m->jump, LETTER_X - LETTER_R - 2, LETTER_Y - LETTER_R - 2, LETTER_X + LETTER_R + 2, LETTER_Y + LETTER_R + 2);
+            u32 widest = m->list.w;
+            if (m->header.w > widest) widest = m->header.w;
+            if (m->hint.w > widest) widest = m->hint.w;
+            if (m->jump.w > widest) widest = m->jump.w;
+            m->strip = STRIP;
+            m->work = ExAllocatePool(widest * STRIP * (screen->bpp == 32 ? 4 : 2));
+        }
+        note("painted by the CPU: %u KB free now, %u lines at a time", free_kb(), m->work ? m->strip : 0);
+        if (!m->work || !kept(&m->header) || !kept(&m->list) || !kept(&m->hint)) {
+            // no panels without text, which look like a freeze: say so, straight on the screen
+            note("no memory to paint the menu");
+            forget(&m->header), forget(&m->list), forget(&m->hint), forget(&m->jump);
+            label(&m->d, &m->body, "Not enough memory", 488, 440, 44, TEXT, CENTRE);
+            hint_text(m, &m->d, "[B] back to the game", 892, 737, TEXT);
+            screen_flush();
+            fonts = false;  // nothing to paint: only B counts now
+        }
+    }
+    if (fonts && !view) {
         fill(m);
         repaint(m, &m->header, paint_header);
         repaint(m, &m->list, paint_list);
         repaint(m, &m->hint, paint_hint);
         screen_flush();
-    } else {
-        note("cannot read the dash fonts");
     }
 
     Buttons last = pad_buttons(usb);  // the opening buttons count as held
@@ -1208,6 +1671,10 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
                 list = count != m->count || !same_rows(before, m->rows, count);
                 if (list) painted_row = ~0u;  // with the hint
             }
+            if (m->lite && header) {
+                if (painted_letter) repaint(m, &m->jump, paint_letter), painted_letter = 0;  // gone before the icon changes under it
+                change_icon(m);
+            }
             if (!view && header) repaint(m, &m->header, paint_header);
             if (!view && list) repaint(m, &m->list, paint_list), repaint(m, &m->hint, paint_hint);
             bool jump = !view && m->letter != painted_letter;
@@ -1249,7 +1716,7 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
             if (!shown_at) shown_at = now_ms();
             in = closing ? closing_from - (float)(now_ms() - closing_at) / FADE_MS : (float)(now_ms() - shown_at) / FADE_MS;
             in = in < 0 ? 0 : in > 1 ? 1 : in;
-            view_fade(view, in);
+            screen_gamma(view_fade(view, in) ? in : 1);
             if (view_begin(view, (now_ms() - opened) / 1000.0f)) {
                 if (fonts && !layered) paint_header(m, &d), paint_list(m, &d), paint_hint(m, &d), paint_letter(m, &d);
                 view_end(view);
@@ -1267,11 +1734,16 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
         LARGE_INTEGER interval = { .QuadPart = -(LONGLONG)POLL_MS * 10000 };
         KeDelayExecutionThread(KernelMode, FALSE, &interval);
     }
+    if (!view) note("%u KB free at the end", free_kb());
     browse_end();
     view_close(view);
+    return_screen(screen, !launch_leaving());
+    screen_gamma(0);
+    if (!launch_leaving()) screen_video_back();
     last_tab = m->tab;
     forget(&m->header), forget(&m->list), forget(&m->hint), forget(&m->jump);
     if (m->work) ExFreePool(m->work);
+    lite_close(m->lite), file_close(m->under);
     font_close(&m->head), font_close(&m->body);
     ExFreePool(m);
     return !stuck;

@@ -23,7 +23,9 @@
 #define NETISO_DEVICE "\\Device\\NetIso0"
 #define IOCTL_NETISO_LIST 0x4E490001u    // names (every netiso.dll)
 #define IOCTL_NETISO_TITLES 0x4E490002u  // "<title id, 8 hex><title>;<name>", or "00000000<name>"
-#define LIST_BYTES (64 * 1024)  // half of it when memory is short
+#define LIST_BYTES (64 * 1024)  // less when memory is short:
+#define LIST_LEAST (16 * 1024)
+#define LIST_SPARE_KB 48        // left for the thread that asks, and the menu
 
 #define SMC_ADDRESS 0x20
 #define SMC_TRAY 0x03
@@ -604,23 +606,27 @@ static u32 asked_at;
 static void start_asking(Browser *b)
 {
     b->empty = "Not enough memory";
-    u32 room = LIST_BYTES;
-    if (!(list = ExAllocatePool(sizeof *list + room)) && !(list = ExAllocatePool(sizeof *list + (room /= 2)))) return;
-    list->room = room;
-    list->ready = false, list->users = 2;
-    list->text[0] = list->text[1] = 0;
-    HANDLE thread;
-    if (!NT_SUCCESS(PsCreateSystemThread(&thread, NULL, ask_server, list, FALSE))) {
-        ExFreePool(list), list = NULL;
-        return;
-    }
-    NtClose(thread);
-    b->empty = "Asking the server...";
     asked_at = KeTickCount;
+    u32 room = LIST_BYTES, free = free_kb();
+    while (room > LIST_LEAST && free < room / 1024 + LIST_SPARE_KB) room /= 2;
+    for (; room >= LIST_LEAST; room /= 2) {
+        if (!(list = ExAllocatePool(sizeof *list + room))) continue;
+        list->room = room;
+        list->ready = false, list->users = 2;
+        list->text[0] = list->text[1] = 0;
+        HANDLE thread;
+        if (NT_SUCCESS(PsCreateSystemThread(&thread, NULL, ask_server, list, FALSE))) {
+            NtClose(thread);
+            b->empty = "Asking the server...";
+            return;
+        }
+        ExFreePool(list), list = NULL;  // its stack did not fit beside the list
+    }
 }
 
 static void check_list(Browser *b)
 {
+    if (!list && KeTickCount - asked_at >= ASK_AGAIN_MS) start_asking(b);  // no memory then
     if (b->count || !list || !list->ready) return;
     if (!list->text[0] && KeTickCount - asked_at >= ASK_AGAIN_MS) {  // none: the server may have missed it, or just started
         drop_list(list), list = NULL;

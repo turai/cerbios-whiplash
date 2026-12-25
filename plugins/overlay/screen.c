@@ -4,8 +4,9 @@
 // from: PCRTC_START is the picture's physical address; the VGA CRTC gives the
 // pitch (CR13, CR19 bits 7-5, CR25 bit 5; in 8-byte units), the pixel depth
 // (CR28 bits 1-0; 16 bpp is 565 with PRAMDAC_GENERAL_CONTROL bit 12, else
-// 555) and the visible line count (CR12, CR07, CR25 bit 1). Front buffers
-// are not padded, so the width is the pitch over the pixel size.
+// 555) and the visible line count (CR12, CR07, CR25 bit 1). The width is the
+// pitch over the pixel size, or what CR01 shows of it (in 8 pixels, less 1) when
+// that is less: Ninja Gaiden Black and Dead or Alive show 720 of 768.
 #include "overlay.h"
 
 #define NV2A 0xFD000000u
@@ -13,6 +14,18 @@
 #define CRTC_INDEX (NV2A + 0x6013D4)
 #define CRTC_DATA (NV2A + 0x6013D5)
 #define PRAMDAC_GENERAL_CONTROL (NV2A + 0x680600)
+
+/* The picture for the CPU: through the kernel's write-combined view of all
+ * memory at 0xF0000000 (PDEs 0xC0300F00 on), which goes by the graphics chip
+ * and its tiling, as the display and the GPU do. A game's screen may lie in a
+ * tiled region (Halo 2's at 480p, the dashboard's at 720p): through the cached
+ * view at 0x80000000 the CPU sees and paints it scrambled. Reads are slow here. */
+#define TILED_VIEW 0xF0000000u
+
+static u8 *picture(u32 start)
+{
+    return (u8 *)(TILED_VIEW | (start & 0x0FFFFFFFu));
+}
 
 static u8 crtc(u8 index)
 {
@@ -39,10 +52,12 @@ bool screen_find(Screen *screen)
     u32 bpp = depth == 3 ? 32 : depth == 2 ? (control & 0x1000 ? 16 : 15) : 0;
     u32 height = (c12 | (c07 & 0x02) << 7 | (c07 & 0x40) << 3 | (c25 & 0x02) << 9) + 1;
     if (!bpp || !pitch || height < 200) return false;
-    screen->bits = (u8 *)(0x80000000u | (start & 0x0FFFFFFFu));
+    screen->bits = picture(start);
     screen->pitch = pitch;
     screen->bpp = bpp;
     screen->width = pitch / (bpp == 32 ? 4 : 2);
+    u32 shown = (c01 + 1u) * 8;
+    if (shown >= 320 && shown < screen->width) screen->width = shown;
     screen->height = height;
     note("screen %ux%u, %u bpp, pitch %u, at %x", screen->width, screen->height, bpp, pitch, (u32)screen->bits);
     return screen->width >= 320 && screen->width <= 1920 && height <= 1080;
@@ -52,13 +67,101 @@ bool screen_find(Screen *screen)
 // one found at the first open may be the one it is drawing into now.
 void screen_current(Screen *screen)
 {
-    screen->bits = (u8 *)(0x80000000u | (*(volatile u32 *)PCRTC_START & 0x0FFFFFFFu));
+    screen->bits = picture(*(volatile u32 *)PCRTC_START);
 }
 
-// The CPU wrote through the cached mapping: push it to memory for scan-out.
+// --- the title's brightness curve ----------------------------------------------------
+// The DAC looks every colour up in 256 entries of red, green and blue, which a
+// title sets for its brightness option (Counter-Strike: the menu came out glaring).
+
+#define DAC_READ_INDEX (NV2A + 0x6813C7)
+#define DAC_WRITE_INDEX (NV2A + 0x6813C8)
+#define DAC_DATA (NV2A + 0x6813C9)
+static u8 ramp[256][3];  // the title's
+static bool ramp_own;    // it is not the straight one
+static int ramp_in;      // what is set, 0 to 256
+
+// The flags in a register, not left on the stack: the compiler does not know
+// that it moved (Counter-Strike rebooted: the loop's end was read from the wrong place).
+static inline u32 interrupts_off(void)
+{
+    u32 flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+static inline void interrupts_back(u32 flags) { __asm__ volatile("pushl %0; popfl" :: "r"(flags) : "memory", "cc"); }
+
+void screen_gamma_keep(void)
+{
+    ramp_own = false, ramp_in = 0;
+    for (u32 i = 0; i < 256; i += 32) {  // in parts: the title's interrupts set it too
+        u32 flags = interrupts_off();
+        *(volatile u8 *)DAC_READ_INDEX = (u8)i;
+        for (u32 k = i; k < i + 32; k++)
+            for (int c = 0; c < 3; c++) ramp[k][c] = *(volatile u8 *)DAC_DATA;
+        interrupts_back(flags);
+    }
+    int off = 0;
+    for (u32 i = 0; i < 256; i++)
+        for (int c = 0; c < 3; c++) {
+            int d = ramp[i][c] - (int)i;
+            if (d < 0) d = -d;
+            if (d > off) off = d;
+        }
+    // Dark at the top: not a curve (or not readable), left alone.
+    ramp_own = off > 2 && ramp[255][0] > 64 && ramp[255][1] > 64 && ramp[255][2] > 64;
+    note("brightness curve at 64, 128, 192: %u %u %u%s", ramp[64][1], ramp[128][1], ramp[192][1],
+         ramp_own ? ": set straight for the menu" : "");
+}
+
+void screen_gamma(float in)
+{
+    int part = in <= 0 ? 0 : in >= 1 ? 256 : (int)(in * 256);
+    if (!ramp_own || part == ramp_in) return;
+    ramp_in = part;
+    for (u32 i = 0; i < 256; i += 32) {
+        u32 flags = interrupts_off();
+        *(volatile u8 *)DAC_WRITE_INDEX = (u8)i;
+        for (u32 k = i; k < i + 32; k++)
+            for (int c = 0; c < 3; c++) *(volatile u8 *)DAC_DATA = (u8)(ramp[k][c] + ((int)k - ramp[k][c]) * part / 256);
+        interrupts_back(flags);
+    }
+}
+
+// --- the video layer ----------------------------------------------------------------
+// The chip shows video in a layer of its own over the picture, and so over the
+// menu, which was open but not seen (Forza's videos).
+
+#define PVIDEO_BUFFER (NV2A + 0x8700)    // bits 0 and 4: which of the two it shows
+#define PVIDEO_STOP (NV2A + 0x8704)      // bit 0: off
+#define PVIDEO_SIZE_OUT (NV2A + 0x8950)  // on the screen, of buffer 0 and 1: height << 16 | width
+static bool video_off;
+static u32 video_buffer;
+
+void screen_video_stop(void)
+{
+    u32 stop = *(volatile u32 *)PVIDEO_STOP, buffer = *(volatile u32 *)PVIDEO_BUFFER;
+    u32 size0 = *(volatile u32 *)PVIDEO_SIZE_OUT, size1 = *(volatile u32 *)(PVIDEO_SIZE_OUT + 4);
+    video_off = !(stop & 1) && (buffer & 0x11);
+    if (stop || buffer || size0 || size1)
+        note("video layer: stop %x, buffer %x, sizes %x %x%s", stop, buffer, size0, size1, video_off ? ": off for the menu" : "");
+    if (!video_off) return;
+    video_buffer = buffer;
+    *(volatile u32 *)PVIDEO_STOP = 1;
+}
+
+void screen_video_back(void)
+{
+    if (!video_off) return;
+    video_off = false;
+    *(volatile u32 *)PVIDEO_STOP = 0;
+    *(volatile u32 *)PVIDEO_BUFFER = video_buffer;
+}
+
+// The CPU's last writes may still wait in its write-combining buffers: out to memory.
 void screen_flush(void)
 {
-    __asm__ volatile("wbinvd" ::: "memory");
+    __asm__ volatile("sfence" ::: "memory");
 }
 
 static inline u32 get(const Screen *s, u8 *p)
@@ -101,6 +204,33 @@ void screen_rect(const Screen *s, u32 x0, u32 y0, u32 x1, u32 y1, u32 argb)
         u8 *p = s->bits + y * s->pitch + x0 * size;
         for (u32 x = x0; x < x1 && x < s->width; x++, p += size) put(s, p, blend(get(s, p), argb));
     }
+}
+
+void screen_over(const Screen *s, u32 x, u32 y, const u32 *argb, u32 n)
+{
+    u32 size = s->bpp == 32 ? 4 : 2;
+    u8 *p = s->bits + y * s->pitch + x * size;
+    for (u32 i = 0; i < n; i++, p += size) {
+        u32 a = argb[i] >> 24, left = 256 - a - (a >> 7);
+        if (!argb[i]) continue;
+        u32 under = left ? get(s, p) : 0;
+        u32 rb = ((under & 0xFF00FF) * left >> 8 & 0xFF00FF) + (argb[i] & 0xFF00FF);
+        u32 g = ((under & 0xFF00) * left >> 8 & 0xFF00) + (argb[i] & 0xFF00);
+        if (rb & 0x1000000) rb = (rb & 0xFFFF) | 0xFF0000;
+        if (rb & 0x100) rb = (rb & 0xFF0000) | 0xFF;
+        if (g & 0x10000) g = 0xFF00;
+        put(s, p, rb | g);
+    }
+}
+
+void screen_cover(const Screen *s, u32 x, u32 y, const u8 *cover, u32 n, u32 argb)
+{
+    static const u8 bits[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
+    u32 size = s->bpp == 32 ? 4 : 2, shade[9];
+    for (u32 i = 0; i < 9; i++) shade[i] = (argb & 0xFFFFFF) | (argb >> 24) * i / 8 << 24;
+    u8 *p = s->bits + y * s->pitch + x * size;
+    for (u32 i = 0; i < n; i++, p += size)
+        if (cover[i]) put(s, p, blend(get(s, p), shade[bits[cover[i] & 15] + bits[cover[i] >> 4]]));
 }
 
 void screen_triangle(const Screen *s, const float *a, const float *b, const float *c, u32 argb)

@@ -37,6 +37,21 @@ HANDLE file_create(const char *path)
     return file;
 }
 
+// One that is there, to read and change; NULL on failure.
+HANDLE file_update(const char *path)
+{
+    ANSI_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK io;
+    HANDLE file;
+    RtlInitAnsiString(&name, path);
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(NtOpenFile(&file, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attributes, &io, 0,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)))
+        return NULL;
+    return file;
+}
+
 bool file_write(HANDLE file, u32 offset, const void *buffer, u32 length)
 {
     IO_STATUS_BLOCK io;

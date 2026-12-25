@@ -17,6 +17,7 @@ HANDLE file_open(const char *path);  // read-only, NULL if missing
 bool file_read(HANDLE file, u32 offset, void *buffer, u32 length);
 bool file_exists(const char *path);
 HANDLE file_create(const char *path);  // for writing, replacing; NULL on failure
+HANDLE file_update(const char *path);  // to read and change it, NULL on failure
 bool file_write(HANDLE file, u32 offset, const void *buffer, u32 length);
 void file_discard(HANDLE file);  // deleted when closed
 void dir_make(const char *path);  // if not there
@@ -38,6 +39,12 @@ typedef struct Screen {
 bool screen_find(Screen *screen);
 void screen_dim(const Screen *screen, u32 x0, u32 y0, u32 x1, u32 y1);
 void screen_flush(void);
+void screen_video_stop(void);  // the title's video layer, which covers the menu; back at the close
+void screen_video_back(void);
+// The title's brightness curve (gamma ramp): kept at the open, and in its place
+// a straight one, in = 0 (the title's) to 1; 0 at the close.
+void screen_gamma_keep(void);
+void screen_gamma(float in);
 // The display: the physical address it scans out from, and showing another
 // picture of the same size and format (from the next frame on).
 u32 screen_start(void);
@@ -48,6 +55,11 @@ void screen_vsync_reset(void);
 void screen_rect(const Screen *screen, u32 x0, u32 y0, u32 x1, u32 y1, u32 argb);  // blended
 // A triangle in screen pixels (any winding), colour 0xAARRGGBB blended over.
 void screen_triangle(const Screen *screen, const float *a, const float *b, const float *c, u32 argb);
+
+// n pixels at (x, y), all on the screen: premultiplied 0xAARRGGBB laid over;
+// or argb where the samples in cover say (8 bits a pixel, all set: whole).
+void screen_over(const Screen *screen, u32 x, u32 y, const u32 *argb, u32 n);
+void screen_cover(const Screen *screen, u32 x, u32 y, const u8 *cover, u32 n, u32 argb);
 
 // backdrop.c: the cached frame and orb, made on first use for this size.
 bool backdrop_draw(const Screen *screen);
@@ -129,11 +141,17 @@ const Smart *smart_values(void);  // NULL: not read yet
 void sound_off(void);
 void sound_on(void);
 
+// clock.c: QueryPerformanceCounter in the title does not count the time paused.
+void clock_hook(void);   // the title loaded, not started
+void clock_pause(void);  // its threads stand still
+void clock_go_on(void);  // they are about to run again
+
 // launch.c: leaving for something else, by a quick reboot. launch_path, _disc
 // and _image only prepare it: what is wrong, or NULL and the menu closes.
 enum { IMAGE_ISO, IMAGE_CCI, IMAGE_NETWORK };
 #define LAUNCH_IMAGE_PATH 0x105  // an image's longest path
-void launch_init(void);  // at plugin start
+void write_code(u8 *to, const void *from, u32 n);  // over write-protected memory
+void launch_init(void *hal_return, void *allocate_contiguous);  // at plugin start: these kernel functions
 bool launch_leaving(void);  // prepared: nothing more to do here
 void launch_go(void);       // the reboot, once the menu has closed
 bool launch_in_dashboard(void);     // the paused title is the dashboard
@@ -148,6 +166,8 @@ const char *launch_image(const char *path, const char *second, int kind);
 // time, frame), the menu's paint through view_sink, view_end (shown).
 typedef struct View View;
 View *view_open(const GPU *gpu, const Screen *screen);
+bool view_short(void);       // it was NULL for lack of memory: trying again would not help
+#define VIEW_SPARE_KB 700  // for an icon, a list and the glyphs, beside the pictures
 void view_close(View *view);
 bool view_begin(View *view, float seconds);
 void view_sink(void *view, const float *a, const float *b, const float *c, u32 argb);
@@ -192,3 +212,49 @@ void view_pod(View *view, float x, float y, float r, bool mirror);
 // OVERLAY_ICON_CUSTOM (NULL, or a built-in it cannot load: the orb).
 // speed: percent of the turning pace (0: 100).
 void view_icon(View *view, u32 icon, const OVERLAY_ICON *custom, u32 speed);
+
+// soft.c: gpu.dll's calls done by the CPU, into memory (slow: for pictures made
+// once). stop_when: asked now and then; true: nothing more is drawn.
+const GPU *soft_gpu(bool (*stop_when)(void));
+
+// lite.c: the GPU view's look for the CPU paint, where memory is short: still
+// pictures of it from the disk (view_bake makes them, on the dashboard), with
+// the text drawn over them. One file for each screen size.
+#define LITE_MAGIC 0x3154494Cu  // "LIT1"
+#define LITE_VERSION 1          // raise when the pictures change
+#define LITE_BUFFER 32768
+enum { LITE_FRAME, LITE_SLOT, LITE_ICON = LITE_SLOT + 2 * VIEW_SLOTS, LITE_PICTURES = LITE_ICON + 8 };  // slot: plain, lit
+typedef struct LitePicture { u32 x, y, w, h, offset; } LitePicture;  // premultiplied 0xAARRGGBB; w 0: none
+typedef struct LiteSlot { float x0, x1, y, h, origin[3], across[3], down[3], focal; } LiteSlot;  // as View.slots
+typedef struct LiteHead {
+    u32 magic, version, width, height;
+    u8 xips[3][16];
+    u32 slot_count;
+    LiteSlot slots[VIEW_SLOTS];
+    LitePicture pictures[LITE_PICTURES];
+} LiteHead;
+void lite_path(char *path, u32 width, u32 height);
+bool lite_head(HANDLE file, LiteHead *head, u32 width, u32 height);  // file NULL: opens it itself; false: none that fits
+
+typedef struct Lite Lite;
+Lite *lite_open(const Screen *screen);  // NULL: no pictures for this size, or no memory
+void lite_close(Lite *lite);
+const LiteHead *lite_info(const Lite *lite);
+// Where it paints from now on: a buffer that shows the screen from (x, y).
+void lite_target(Lite *lite, const Screen *to, int x, int y);
+bool lite_picture(Lite *lite, u32 index);  // LITE_*, laid over what falls into the target
+u32 lite_icon(const Lite *lite, u32 kind);    // OVERLAY_ICON_*'s picture (the orb's if it has none)
+void lite_sink(void *lite, const float *a, const float *b, const float *c, u32 argb);  // smooth edges
+u32 free_kb(void);  // menu.c: of the console's memory
+bool lite_reserve(Lite *lite, u32 pixels);  // memory for the sink, for targets up to so many
+void lite_flush(Lite *lite);               // what the sink still holds
+void lite_onto(Lite *lite, int slot);      // as view_onto, view_onto_at
+void lite_onto_at(Lite *lite, int slot, float x, float y);
+void lite_point(const Lite *lite, float *p);  // where the sink puts a point of the screen
+bool lite_hidden(const Lite *lite, float x0, float y0, float x1, float y1);  // none of it falls into the target
+
+// view.c, for lite.c's pictures
+bool view_baked(u32 width, u32 height);  // there, and of this dash
+bool view_bake(u32 width, u32 height, void (*paint)(View *, const Screen *), bool (*stop)(void));
+// menu.c: makes the next pictures that are missing (title running); false: none are, or it cannot
+bool menu_bake(bool (*stop)(void));

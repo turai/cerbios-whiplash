@@ -125,6 +125,7 @@ struct View {
     u8 dash_key[16];  // settings3.xip's header: which dash the caches were made from
     bool noisy;            // the dash's "noisy camera": everything but the title's picture sways
     float sway_x, sway_y;  // this frame's sway, screen pixels
+    u8 straight_in;        // the menu's paint drawn straight (no memory for its layer): its share, as the layers'
     Batch frame;
     Batch pod;           // the A pod's triangles (screen), for drawing elsewhere
     float pod_x, pod_y, pod_r;
@@ -145,9 +146,9 @@ struct View {
     u32 vram_address, half_bytes;  // the GPU's address; one half
     u32 fill;                      // the half prepare() writes (and the next frame draws)
     u32 orb_vertices;              // in one half
-    float lo_x, lo_y, hi_x, hi_y;  // the orb's extent on screen (quarter pixels), from the vertices computed
-    bool bounds;                   // project() is doing a part of the orb that is drawn
-    OVERLAY_BOX box;               // where icons go: the orb's square, once measured
+    OVERLAY_BOX box;               // where icons go: the orb's square
+    bool orb_tried, orb_ok, orb_missing;  // loaded only when shown (orb_want); a mesh did not load
+    bool orb_cached;               // its meshes are in the open cache
     const OVERLAY_ICON *icon;      // a plugin's icon instead of the orb, or NULL
     u32 icon_kind;                 // OVERLAY_ICON_*, as asked
     Builtin *builtin;              // the built-in icon drawn instead of the orb, or NULL
@@ -279,7 +280,7 @@ static void load_mesh(void *context, const Mat *transform, const char *material,
         if (positions) render_free(positions);
         if (normals) render_free(normals);
         if (ok) v->mesh_count++;
-        else note("gpu view: mesh %s not loaded", mesh);
+        else note("gpu view: mesh %s not loaded", mesh), v->orb_missing = true;
     }
     if (v->instance_count == MAX_INSTANCES) return;
     Instance *in = &v->instances[v->instance_count++];  // also when not loaded: add_mesh() counts the same
@@ -370,12 +371,6 @@ static void project(View *v, const Mat *transform, const Mesh *m, const u32 *col
         u32 level = to_int(facing * 255);
         float f = 1 / (pz < -0.05f ? -pz : 0.05f);  // the orb is in front: no clipping
         float sx = ax + bx * px * f, sy = ay + by * py * f;
-        if (v->bounds) {  // the orb's as drawn: the box icons go in
-            if (sx < v->lo_x) v->lo_x = sx;
-            if (sx > v->hi_x) v->hi_x = sx;
-            if (sy < v->lo_y) v->lo_y = sy;
-            if (sy > v->hi_y) v->hi_y = sy;
-        }
         union { float f; u32 u; } x = { sx + 12582912.0f }, y = { sy + 12582912.0f };
         out[0] = ((x.u - 0x4B400000u) & 0xFFFF) | (y.u - 0x4B400000u) << 16;
         out[1] = colors[level > 255 ? 255 : level];
@@ -395,7 +390,6 @@ static void add_mesh(void *context, const Mat *transform, const char *material, 
         in->transform = *transform, in->valid = true, in->written = 0;
     if (in->mesh >= v->mesh_count || in->written & 1 << v->fill) return;
     const Mesh *m = &v->meshes[in->mesh];
-    v->bounds = in->role == PART_ORB;
     project(v, transform, m, in->colors, (u32 *)(v->vram + v->fill * v->half_bytes) + in->base * 2);
     in->written |= 1 << v->fill;
     v->computed += m->vertex_count;
@@ -422,7 +416,7 @@ static void icon_free(View *v, Builtin *b)
     for (u32 p = 0; p < b->part_count; p++)
         if (b->parts[p].vertices) ExFreePool(b->parts[p].vertices), ExFreePool(b->parts[p].index);
     if (b->vram) v->gpu->FreeMemory(b->vram);
-    b->part_count = 0, b->vram = NULL, b->ok = false;
+    b->part_count = b->vertex_count = 0, b->vram = NULL, b->ok = false;
 }
 
 // The scene's transform of each of a placed icon's parts (the first shape of each mesh).
@@ -922,6 +916,12 @@ static u32 premultiplied(u32 argb)
     return al << 24 | ((argb >> 16 & 255) * al / 255) << 16 | ((argb >> 8 & 255) * al / 255) << 8 | (argb & 255) * al / 255;
 }
 
+// A colour of what is drawn straight into the frame: faded as the layers.
+static u32 faded(const View *v, u32 argb)
+{
+    return (argb >> 24) * v->straight_in / 255 << 24 | (argb & 0xFFFFFF);
+}
+
 void view_slot(View *v, u32 slot, bool lit)
 {
     if (slot >= v->slot_count) return;
@@ -940,7 +940,7 @@ void view_slot(View *v, u32 slot, bool lit)
     }
     for (u32 i = 0; i < n; i++)
         for (int k = 0; k < 3; k++) {
-            color(gpu, v->layer ? premultiplied(t[i].c[k]) : t[i].c[k]);
+            color(gpu, v->layer ? premultiplied(t[i].c[k]) : faded(v, t[i].c[k]));
             if (textured) gpu->TexCoord2f(t[i].t[k][0], t[i].t[k][1]);
             float x = v->layer ? (t[i].p[k][0] - v->frame_x) * v->ss : t[i].p[k][0];
             float y = v->layer ? (t[i].p[k][1] - v->frame_y) * v->ss : t[i].p[k][1];
@@ -1021,8 +1021,12 @@ static bool background_by_gpu(View *v, const GPU_TEXTURE *into, bool dim)
     const Screen *s = v->screen;
     const GPU *gpu = v->gpu;
     u32 w = into->width, h = into->height;
-    GPU_TEXTURE screen = { NULL, (u32)s->bits & 0x0FFFFFFF, s->width, s->height, s->pitch,
+    // A texture starts at 128 bytes, a screen may not (Unreal Championship's loading
+    // screen, at ..40: the GPU refused it): from the 128 before, those pixels skipped.
+    u32 address = (u32)s->bits & 0x0FFFFFFF, skip = (address & 127) / (s->bpp == 32 ? 4 : 2);
+    GPU_TEXTURE screen = { NULL, address & ~127u, s->width + skip, s->height, s->pitch,
                            s->bpp == 32 ? GPU_RGBA8 : GPU_RGB565 };
+    float left = (float)skip / screen.width;
     GPU_SURFACE target = { into->address, into->pitch, w, h, 16, 0 };
     if (!gpu->BeginFrame(&target)) return false;
     gpu->Disable(GPU_BLEND);
@@ -1030,10 +1034,10 @@ static bool background_by_gpu(View *v, const GPU_TEXTURE *into, bool dim)
     gpu->Enable(GPU_TEXTURE_2D);
     gpu->Begin(GPU_QUADS);
     gpu->Color4ub(255, 255, 255, 255);
-    gpu->TexCoord2f(0, 0), gpu->Vertex3f(0, 0, 0);
+    gpu->TexCoord2f(left, 0), gpu->Vertex3f(0, 0, 0);
     gpu->TexCoord2f(1, 0), gpu->Vertex3f(w, 0, 0);
     gpu->TexCoord2f(1, 1), gpu->Vertex3f(w, h, 0);
-    gpu->TexCoord2f(0, 1), gpu->Vertex3f(0, h, 0);
+    gpu->TexCoord2f(left, 1), gpu->Vertex3f(0, h, 0);
     gpu->End();
     gpu->Disable(GPU_TEXTURE_2D);
     if (dim) {  // screen_dim's 0xA8041004 over it
@@ -1057,7 +1061,9 @@ static bool make_background(View *v)
     if (!v->gpu->TexImage2D(&v->background, GPU_RGB565, w, h, NULL)) return false;
     if ((s->bpp == 32 || s->bpp == 16) && background_by_gpu(v, &v->background, true)) {
         // The sharp picture for opening and closing: ~1.8 MB at 720p, if there.
-        if (v->gpu->TexImage2D(&v->snapshot, GPU_RGB565, s->width, s->height, NULL) &&
+        // Not when what must follow would not fit then.
+        u32 rest = (s->pitch * s->height + s->width * s->height * 6) / 1024 + 2 * VIEW_SPARE_KB;
+        if (free_kb() >= rest && v->gpu->TexImage2D(&v->snapshot, GPU_RGB565, s->width, s->height, NULL) &&
             !background_by_gpu(v, &v->snapshot, false))
             v->gpu->DeleteTexture(&v->snapshot), v->snapshot.pixels = NULL;
         return true;
@@ -1151,6 +1157,16 @@ static u32 cache_body(const CacheHead *h)
     return n;
 }
 
+static void meshes_free(View *v)
+{
+    for (u32 i = 0; i < v->mesh_count; i++) {
+        if (v->meshes[i].vertices) ExFreePool(v->meshes[i].vertices);
+        if (v->meshes[i].index) ExFreePool(v->meshes[i].index);
+        v->meshes[i].vertices = NULL, v->meshes[i].index = NULL;
+    }
+    v->mesh_count = 0;
+}
+
 // Back to nothing loaded (a cache that did not read through).
 static void cache_drop(View *v)
 {
@@ -1166,12 +1182,6 @@ static void cache_drop(View *v)
     v->slot_count = 0, v->have_buttons = false;
     for (int i = 0; i < 2; i++)
         if (v->slot_texture[i].pixels) v->gpu->DeleteTexture(&v->slot_texture[i]), v->slot_texture[i] = (GPU_TEXTURE){ 0 };
-    for (u32 i = 0; i < v->mesh_count; i++) {
-        if (v->meshes[i].vertices) ExFreePool(v->meshes[i].vertices);
-        if (v->meshes[i].index) ExFreePool(v->meshes[i].index);
-        v->meshes[i].vertices = NULL, v->meshes[i].index = NULL;
-    }
-    v->mesh_count = 0;
 }
 
 // The cache's body, read through a window (not all of it next to what is made from it).
@@ -1195,38 +1205,47 @@ static bool take(Reader *r, void *to, u32 bytes)
     return true;
 }
 
+static CacheHead cache_head;  // of the cache in use
+
+static u32 cache_orb(const CacheHead *h)  // the orb's meshes, at the end
+{
+    u32 n = 0;
+    for (u32 i = 0; i < h->mesh_count; i++) n += h->meshes[i].vertex_count * 24 + h->meshes[i].triangles * 6;
+    return n;
+}
+
 static bool cache_load(View *v)
 {
-    static CacheHead want, h;
+    static CacheHead want;
     char path[96];
     cache_key(v, &want, path);
     u32 t0 = KeTickCount;
     HANDLE f = file_open(path);
-    bool ok = f && file_read(f, 0, &h, sizeof h);
-    for (u32 i = 0; ok && i < CACHE_KEY_BYTES; i++) ok = ((u8 *)&h)[i] == ((u8 *)&want)[i];
-    ok = ok && h.mesh_count <= MAX_MESHES && h.slot_count <= VIEW_SLOTS && h.frame_words && h.frame_words < 4000000 &&
-         h.frame_w && h.frame_w <= 4096 && h.frame_h && h.frame_h <= 4096 &&
-         h.pod_count < 100000;
-    for (u32 i = 0; ok && i < h.slot_count; i++) ok = h.slots[i].normal_count < 100000 && h.slots[i].lit_count < 100000;
-    for (u32 i = 0; ok && i < h.mesh_count; i++) ok = h.meshes[i].vertex_count < 65536 && h.meshes[i].triangles < 200000;
-    u32 size = ok ? cache_body(&h) : 0;
-    Reader r = { f, ok ? render_alloc(READ_WINDOW) : NULL, sizeof h, size, 0, 0 };
+    bool ok = f && file_read(f, 0, &cache_head, sizeof cache_head);
+    for (u32 i = 0; ok && i < CACHE_KEY_BYTES; i++) ok = ((u8 *)&cache_head)[i] == ((u8 *)&want)[i];
+    ok = ok && cache_head.mesh_count <= MAX_MESHES && cache_head.slot_count <= VIEW_SLOTS && cache_head.frame_words && cache_head.frame_words < 4000000 &&
+         cache_head.frame_w && cache_head.frame_w <= 4096 && cache_head.frame_h && cache_head.frame_h <= 4096 &&
+         cache_head.pod_count < 100000;
+    for (u32 i = 0; ok && i < cache_head.slot_count; i++) ok = cache_head.slots[i].normal_count < 100000 && cache_head.slots[i].lit_count < 100000;
+    for (u32 i = 0; ok && i < cache_head.mesh_count; i++) ok = cache_head.meshes[i].vertex_count < 65536 && cache_head.meshes[i].triangles < 200000;
+    u32 size = ok ? cache_body(&cache_head) - cache_orb(&cache_head) : 0;
+    Reader r = { f, ok ? render_alloc(READ_WINDOW) : NULL, sizeof cache_head, size, 0, 0 };
     ok = ok && r.window;
 #define TAKE(to, bytes) (ok = ok && take(&r, (to), (bytes)))
     if (ok) {
-        v->frame_runs = render_alloc(h.frame_words * 4), v->frame_run_words = h.frame_words;
-        TAKE(v->frame_runs, h.frame_words * 4);
-        v->frame_x = h.frame_x, v->frame_y = h.frame_y, v->frame_w = h.frame_w, v->frame_h = h.frame_h;
-        v->frame.count = h.frame_triangles;  // for the log
-        v->pod.tris = render_alloc((h.pod_count ? h.pod_count : 1) * sizeof(Tri)), v->pod.count = v->pod.capacity = h.pod_count;
-        TAKE(v->pod.tris, h.pod_count * sizeof(Tri));
-        v->pod_x = h.pod[0], v->pod_y = h.pod[1], v->pod_r = h.pod[2];
+        v->frame_runs = render_alloc(cache_head.frame_words * 4), v->frame_run_words = cache_head.frame_words;
+        TAKE(v->frame_runs, cache_head.frame_words * 4);
+        v->frame_x = cache_head.frame_x, v->frame_y = cache_head.frame_y, v->frame_w = cache_head.frame_w, v->frame_h = cache_head.frame_h;
+        v->frame.count = cache_head.frame_triangles;  // for the log
+        v->pod.tris = render_alloc((cache_head.pod_count ? cache_head.pod_count : 1) * sizeof(Tri)), v->pod.count = v->pod.capacity = cache_head.pod_count;
+        TAKE(v->pod.tris, cache_head.pod_count * sizeof(Tri));
+        v->pod_x = cache_head.pod[0], v->pod_y = cache_head.pod[1], v->pod_r = cache_head.pod[2];
         for (int i = 0; i < 2; i++)
-            for (int k = 0; k < 3; k++) v->buttons[i][k] = h.buttons[i][k];
-        v->have_buttons = h.have_buttons;
-        for (u32 i = 0; ok && i < h.slot_count; i++) {
+            for (int k = 0; k < 3; k++) v->buttons[i][k] = cache_head.buttons[i][k];
+        v->have_buttons = cache_head.have_buttons;
+        for (u32 i = 0; ok && i < cache_head.slot_count; i++) {
             typeof(v->slots[0]) *s = &v->slots[i];
-            typeof(h.slots[0]) *c = &h.slots[i];
+            typeof(cache_head.slots[0]) *c = &cache_head.slots[i];
             s->normal_count = c->normal_count, s->lit_count = c->lit_count;
             s->x0 = c->x0, s->x1 = c->x1, s->y = c->y, s->h = c->h, s->focal = c->focal;
             for (int k = 0; k < 3; k++) s->origin[k] = c->origin[k], s->across[k] = c->across[k], s->down[k] = c->down[k];
@@ -1236,28 +1255,45 @@ static bool cache_load(View *v)
             TAKE(s->normal, c->normal_count * sizeof(CTri));
             TAKE(s->lit, c->lit_count * sizeof(CTri));
         }
-        for (int i = 0; ok && h.textured && i < 2; i++)
+        for (int i = 0; ok && cache_head.textured && i < 2; i++)
             ok = v->gpu->TexImage2D(&v->slot_texture[i], GPU_DXT1, 512, 64, NULL) &&
                  take(&r, v->slot_texture[i].pixels, SLOT_TEXTURE_BYTES);
-        for (u32 i = 0; ok && i < h.mesh_count; i++) {
-            Mesh *m = &v->meshes[i];
-            copy(m->name, h.meshes[i].name, sizeof m->name);
-            m->triangles = h.meshes[i].triangles, m->vertex_count = h.meshes[i].vertex_count;
-            m->vertices = ExAllocatePool(m->vertex_count * 24);
-            m->index = ExAllocatePool((m->triangles * 3 + 1) * 2);
-            v->mesh_count = i + 1;
-            TAKE(m->vertices, m->vertex_count * 24);
-            TAKE(m->index, m->triangles * 6);
-            if (ok) m->index[m->triangles * 3] = 0;
-        }
+    }
+    if (r.window) render_free(r.window);
+    file_close(f);
+    if (!ok) cache_drop(v);
+    if (ok) note("gpu view: from the cache in %u ms (%u KB): %u buttons%s", KeTickCount - t0, size / 1024,
+                 v->slot_count, cache_head.textured ? " (textured)" : "");
+    else if (f) note("gpu view: cache %s not usable, made again", path);
+    v->orb_cached = ok && cache_head.mesh_count;
+    return ok;
+}
+
+// The orb's meshes, from the cache cache_load() read the rest of.
+static bool cache_load_orb(View *v)
+{
+    static CacheHead key;
+    char path[96];
+    cache_key(v, &key, path);
+    HANDLE f = file_open(path);
+    u32 size = cache_orb(&cache_head);
+    Reader r = { f, f ? render_alloc(READ_WINDOW) : NULL, sizeof cache_head + cache_body(&cache_head) - size, size, 0, 0 };
+    bool ok = r.window != NULL;
+    for (u32 i = 0; ok && i < cache_head.mesh_count; i++) {
+        Mesh *m = &v->meshes[i];
+        copy(m->name, cache_head.meshes[i].name, sizeof m->name);
+        m->triangles = cache_head.meshes[i].triangles, m->vertex_count = cache_head.meshes[i].vertex_count;
+        m->vertices = ExAllocatePool(m->vertex_count * 24);
+        m->index = ExAllocatePool((m->triangles * 3 + 1) * 2);
+        v->mesh_count = i + 1;
+        TAKE(m->vertices, m->vertex_count * 24);
+        TAKE(m->index, m->triangles * 6);
+        if (ok) m->index[m->triangles * 3] = 0;
     }
 #undef TAKE
     if (r.window) render_free(r.window);
     file_close(f);
-    if (!ok) cache_drop(v);
-    if (ok) note("gpu view: from the cache in %u ms (%u KB): %u buttons%s, %u orb meshes", KeTickCount - t0, size / 1024,
-                 v->slot_count, h.textured ? " (textured)" : "", v->mesh_count);
-    else if (f) note("gpu view: cache %s not usable, made again", path);
+    if (!ok) meshes_free(v);
     return ok;
 }
 
@@ -1400,6 +1436,87 @@ static void icon_cache_save(View *v, u32 kind, const Builtin *b)
 
 static bool make_frame_layer(View *v);
 
+static void orb_view(View *v)
+{
+    // The orb camera's view (inverse of T(position) * R(axis, angle)) and
+    // focal length, as batch_add() makes them.
+    const Camera *cam = &orb_camera;
+    Mat rotation = mat_rotation(cam->axis[0], cam->axis[1], cam->axis[2], cam->angle);
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) v->view.m[i][j] = rotation.m[j][i];
+        v->view.m[i][3] = -(v->view.m[i][0] * cam->position[0] + v->view.m[i][1] * cam->position[1] +
+                            v->view.m[i][2] * cam->position[2]);
+    }
+    float half = cam->fov / 2;
+    v->focal = 480 * r_cos(half) / r_sin(half);
+    // The square its parts cover, as measured on screen (2026-12-25), so that
+    // an icon can go there without loading the orb (~2 MB).
+    float s = v->screen->height / 960.0f;
+    v->box = (OVERLAY_BOX){ (v->screen->width - 1280 * s) / 2 + 780.7f * s, 207.7f * s, 413.3f * s };
+    v->icon_kind = ~0u;  // none asked yet
+}
+
+static bool orb_open_scene(View *v)
+{
+    v->orb_file = file_open(DASH_DATA "mainmenu5.xip");
+    v->orb_open = v->orb_file && xip_open(&v->orb_xip, v->orb_file);
+    v->orb_text = v->orb_open ? xip_load(&v->orb_xip, "default.xap", NULL) : NULL;
+    v->orb_scene = v->orb_text ? scene_open(v->orb_text) : NULL;
+    if (v->orb_scene) scene_prune(v->orb_scene, keep, NULL);  // a frame walks only the orb's branches
+    return v->orb_scene != NULL;
+}
+
+// Its meshes and the sprite.
+static bool orb_load(View *v)
+{
+    scene_draw(v->orb_scene, load_mesh, NULL, v);
+    v->half_bytes = (v->orb_vertices * 8 + 63) & ~63u;
+    unsigned long address = 0;
+    v->vram = v->half_bytes ? v->gpu->AllocMemory(2 * v->half_bytes, &address) : NULL;
+    v->vram_address = address;
+    bool ok = v->vram != NULL && !v->orb_missing;
+    if (ok) {
+        u32 bytes;
+        u8 *xbx = (u8 *)xip_load(&v->orb_xip, "xbox4.xbx", &bytes);  // XPR0: 0x800 header, 256x256 swizzled ARGB
+        if (xbx && bytes >= 0x800 + 256 * 256 * 4) v->gpu->TexImage2D(&v->sprite, GPU_RGBA8_SWIZZLED, 256, 256, xbx + 0x800);
+        if (xbx) render_free(xbx);
+        ok = v->sprite.pixels != NULL;
+    }
+    return ok;
+}
+
+static void orb_free(View *v)
+{
+    if (v->vram) v->gpu->FreeMemory(v->vram);
+    if (v->sprite.pixels) v->gpu->DeleteTexture(&v->sprite);
+    meshes_free(v);
+    if (v->orb_scene) scene_close(v->orb_scene);
+    if (v->orb_text) render_free(v->orb_text);
+    if (v->orb_open) xip_close(&v->orb_xip);
+    file_close(v->orb_file);
+    v->vram = NULL, v->sprite.pixels = NULL, v->orb_scene = NULL, v->orb_text = NULL, v->orb_open = false, v->orb_file = NULL;
+    v->instance_count = v->orb_vertices = v->orb_triangles = 0;
+    v->orb_ok = v->orb_missing = false;
+}
+
+// All of the orb, or (short of memory) nothing of it. Once in an open.
+static bool orb_want(View *v)
+{
+    if (v->orb_tried) return v->orb_ok;
+    u32 t0 = KeTickCount;
+    v->orb_tried = true;
+    if (v->orb_cached) cache_load_orb(v);  // else from the dash's file
+    v->orb_ok = orb_open_scene(v) && orb_load(v);
+    note("gpu view: orb %s in %u ms: %u triangles in %u meshes, %u shapes, %u vertices (%u KB for the GPU)",
+         v->orb_ok ? "loaded" : "not loaded", KeTickCount - t0, v->orb_triangles, v->mesh_count, v->instance_count, v->orb_vertices,
+         2 * v->half_bytes / 1024);
+    if (!v->orb_ok) orb_free(v);
+    return v->orb_ok;
+}
+
+static bool short_of_memory;
+bool view_short(void) { return short_of_memory; }
+
 View *view_open(const GPU *gpu, const Screen *screen)
 {
     View *v = ExAllocatePool(sizeof(View));
@@ -1412,17 +1529,7 @@ View *view_open(const GPU *gpu, const Screen *screen)
     v->ss = NT_SUCCESS(MmQueryStatistics(&memory)) && memory.TotalPhysicalPages > 64 * 256 ? 2 : 1;
     v->layout = cache_layout(screen->width, screen->height);
     screen_vsync_reset();
-    // The orb camera's view (inverse of T(position) * R(axis, angle)) and
-    // focal length, as batch_add() makes them.
-    const Camera *cam = &orb_camera;
-    Mat rotation = mat_rotation(cam->axis[0], cam->axis[1], cam->axis[2], cam->angle);
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) v->view.m[i][j] = rotation.m[j][i];
-        v->view.m[i][3] = -(v->view.m[i][0] * cam->position[0] + v->view.m[i][1] * cam->position[1] +
-                            v->view.m[i][2] * cam->position[2]);
-    }
-    float half = cam->fov / 2;
-    v->focal = 480 * r_cos(half) / r_sin(half);
+    orb_view(v);
     u32 t0 = KeTickCount, step[8], n = 0;  // where the time goes (logged)
     bool ok = make_background(v);
     step[n++] = KeTickCount;
@@ -1455,38 +1562,17 @@ View *view_open(const GPU *gpu, const Screen *screen)
     ok = ok && make_frame_layer(v);
     step[n++] = KeTickCount;
 
-    v->orb_file = ok ? file_open(DASH_DATA "mainmenu5.xip") : NULL;
-    v->orb_open = v->orb_file && xip_open(&v->orb_xip, v->orb_file);
-    v->orb_text = v->orb_open ? xip_load(&v->orb_xip, "default.xap", NULL) : NULL;
-    v->orb_scene = v->orb_text ? scene_open(v->orb_text) : NULL;
-    if (v->orb_scene) scene_prune(v->orb_scene, keep, NULL);  // a frame walks only the orb's branches
-    ok = v->orb_scene != NULL;
-    step[n++] = KeTickCount;
-    if (ok) {
-        scene_draw(v->orb_scene, load_mesh, NULL, v);
-        v->half_bytes = (v->orb_vertices * 8 + 63) & ~63u;
-        unsigned long address = 0;
-        v->vram = v->half_bytes ? gpu->AllocMemory(2 * v->half_bytes, &address) : NULL;
-        v->vram_address = address;
-        ok = v->vram != NULL;
+    if (ok && !cached && orb_want(v)) {  // the cache holds it too
+        cache_save(v);
+        if (free_kb() < 4 * VIEW_SPARE_KB) orb_free(v), v->orb_tried = false;
     }
-    if (ok) {
-        u32 bytes;
-        u8 *xbx = (u8 *)xip_load(&v->orb_xip, "xbox4.xbx", &bytes);  // XPR0: 0x800 header, 256x256 swizzled ARGB
-        if (xbx && bytes >= 0x800 + 256 * 256 * 4) gpu->TexImage2D(&v->sprite, GPU_RGBA8_SWIZZLED, 256, 256, xbx + 0x800);
-        if (xbx) render_free(xbx);
-    }
-    if (ok && !cached) cache_save(v);
     if (v->frame.tris) render_free(v->frame.tris), v->frame.tris = NULL;  // in the layer now
     if (v->frame_runs) render_free(v->frame_runs), v->frame_runs = NULL;
     step[n++] = KeTickCount;
-    note("gpu view open, ms: background %u, our buffer %u, frame scene (or cache) %u, buttons %u, frame layer %u, orb scene %u, "
-         "orb meshes + sprite %u",
-         step[0] - t0, step[1] - step[0], step[2] - step[1], step[3] - step[2], step[4] - step[3], step[5] - step[4],
-         step[6] - step[5]);
-    note("gpu view %s in %u ms: frame %u triangles, orb %u in %u meshes, %u shapes, %u vertices (%u KB for the GPU)",
-         ok ? "ready" : "failed", KeTickCount - t0, v->frame.count, v->orb_triangles, v->mesh_count, v->instance_count,
-         v->orb_vertices, 2 * v->half_bytes / 1024);
+    note("gpu view open, ms: background %u, our buffer %u, frame scene (or cache) %u, buttons %u, frame layer %u, cache written %u",
+         step[0] - t0, step[1] - step[0], step[2] - step[1], step[3] - step[2], step[4] - step[3], step[5] - step[4]);
+    note("gpu view %s in %u ms: frame %u triangles, %u KB free", ok ? "ready" : "failed", KeTickCount - t0, v->frame.count, free_kb());
+    short_of_memory = !ok && !v->failed && free_kb() < VIEW_SPARE_KB;
     if (!ok || v->failed) {
         view_close(v);
         return NULL;
@@ -1515,7 +1601,6 @@ void view_close(View *v)
     GPU_TEXTURE *drawn[] = { &v->background, &v->snapshot, &v->frame_layer, &v->menu_layer, &v->menu_big, &v->slot_texture[0], &v->slot_texture[1] };
     for (u32 i = 0; i < sizeof drawn / sizeof *drawn; i++) end_drawing(drawn[i]->pixels);
     if (v->background.pixels) v->gpu->DeleteTexture(&v->background);
-    if (v->sprite.pixels) v->gpu->DeleteTexture(&v->sprite);
     if (v->snapshot.pixels) v->gpu->DeleteTexture(&v->snapshot);
     if (v->frame_layer.pixels) v->gpu->DeleteTexture(&v->frame_layer);
     if (v->menu_layer.pixels) v->gpu->DeleteTexture(&v->menu_layer);
@@ -1526,13 +1611,8 @@ void view_close(View *v)
     if (v->frame_runs) render_free(v->frame_runs);
     if (v->pod.tris) render_free(v->pod.tris);
     for (u32 i = 0; i < v->slot_count; i++) render_free(v->slots[i].normal), render_free(v->slots[i].lit);
-    if (v->vram) v->gpu->FreeMemory(v->vram);
+    orb_free(v);
     for (u32 i = 0; i < ICON_KINDS; i++) icon_free(v, &v->builtins[i]);
-    for (u32 i = 0; i < v->mesh_count; i++) ExFreePool(v->meshes[i].vertices), ExFreePool(v->meshes[i].index);
-    scene_close(v->orb_scene);
-    if (v->orb_text) render_free(v->orb_text);
-    if (v->orb_open) xip_close(&v->orb_xip);
-    file_close(v->orb_file);
     v->gpu->Release();
     ExFreePool(v);
 }
@@ -1696,7 +1776,8 @@ static bool make_frame_layer(View *v)
     // The frame is drawn at twice the size into that big one first and
     // filtered down (the dash's look): it is not the menu's yet, and one
     // 14 MB texture (720p) less is made. Without it, straight.
-    if (v->gpu->TexImage2D(&v->menu_layer, GPU_RGBA8, w, h, NULL) && v->ss > 1 &&
+    // With little memory the icon goes first, and the text is drawn every frame.
+    if (free_kb() >= w * h * 4 / 1024 + VIEW_SPARE_KB && v->gpu->TexImage2D(&v->menu_layer, GPU_RGBA8, w, h, NULL) && v->ss > 1 &&
         !v->gpu->TexImage2D(&v->menu_big, GPU_RGBA8, 2 * w, 2 * h, NULL))
         v->ss = 1;  // the menu straight into its layer
     if (!v->menu_layer.pixels) v->ss = 1;
@@ -1769,8 +1850,6 @@ static void prepare(View *v, float seconds)
     v->seconds = seconds;
     v->fill ^= 1;
     v->instance_count = 0;
-    bool measure = v->box.size == 0;
-    if (measure) v->lo_x = v->lo_y = 1e9f, v->hi_x = v->hi_y = -1e9f;
     // The dash's noisy camera (xboxdash.xbe, its Viewpoint): T = seconds / 4,
     // yaw 1 degree * sin(T * pi / 2), pitch 1 degree * sin(T * pi), as a
     // turn of the camera. Under a degree that is a slide of the picture:
@@ -1793,12 +1872,7 @@ static void prepare(View *v, float seconds)
     ftz = mxcsr | 0x8000;
     __asm__ volatile("ldmxcsr %0" ::"m"(ftz));
     u32 t0 = rdtsc();
-    if ((!v->icon && !v->builtin) || measure) scene_draw(v->orb_scene, add_mesh, spin, v);  // under an icon: not needed
-    if (measure && v->hi_x > v->lo_x) {
-        float w = (v->hi_x - v->lo_x) / 4, h = (v->hi_y - v->lo_y) / 4, size = w > h ? w : h;
-        v->box = (OVERLAY_BOX){ (v->lo_x + v->hi_x) / 8 - size / 2, (v->lo_y + v->hi_y) / 8 - size / 2, size };
-        note("gpu view: icon box %u,%u size %u", (u32)v->box.x, (u32)v->box.y, (u32)v->box.size);
-    }
+    if (!v->icon && !v->builtin && v->orb_ok) scene_draw(v->orb_scene, add_mesh, spin, v);  // under an icon: not needed
     if (v->builtin && v->box.size > 0) icon_vertices(v, v->builtin);
     u32 t1 = rdtsc();
     __asm__ volatile("fldcw %0" ::"m"(control));
@@ -1806,6 +1880,39 @@ static void prepare(View *v, float seconds)
     v->cycles_walk += t1 - t0;
     v->cpu_ms += KeTickCount - start;
     v->prepared = true;
+}
+
+// The orb or the icon in its place, as prepare() left it.
+static void draw_icon(View *v)
+{
+    const GPU *gpu = v->gpu;
+    u32 half = v->vram_address + v->fill * v->half_bytes;
+    if (v->icon) {
+        v->icon->draw(v->icon->context, gpu, &v->box, v->seconds);
+        gpu->Disable(GPU_TEXTURE_2D);  // as the icon was asked to leave them
+        gpu->Enable(GPU_BLEND);
+        gpu->BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    }
+    if (v->builtin && v->box.size > 0) {
+        Builtin *b = v->builtin;
+        u32 at = b->address + v->fill * b->half_bytes;
+        for (u32 p = 0; p < b->part_count; p++) {
+            gpu->VertexPointer(8, at + b->base[p] * 8);
+            gpu->ColorPointer(8, at + b->base[p] * 8 + 4);
+            gpu->DrawElements(GPU_TRIANGLES, b->parts[p].triangles * 3, b->parts[p].index);
+        }
+    }
+    bool held = v->icon || v->builtin;  // an icon instead of the orb
+    for (u32 i = 0; i < v->instance_count; i++) {
+        const Instance *in = &v->instances[i];
+        if (held || in->mesh >= v->mesh_count || in->role == PART_ARM) continue;
+        const Mesh *m = &v->meshes[in->mesh];
+        gpu->VertexPointer(8, half + in->base * 8);
+        gpu->ColorPointer(8, half + in->base * 8 + 4);
+        gpu->DrawElements(GPU_TRIANGLES, m->triangles * 3, m->index);
+    }
+    gpu->ColorPointer(0, 0);
+    if (!held && v->orb_ok) sprite(v);  // the X in the orb
 }
 
 // seconds is used for the first frame; later ones were prepared at the time
@@ -1856,34 +1963,8 @@ bool view_begin(View *v, float seconds)
     float dx = (1 - zoom) * cx + v->sway_x, dy = (1 - zoom) * cy + v->sway_y;
     gpu->Transform(zoom, dx, dy);
     u32 t3 = rdtsc();
-    u32 half = v->vram_address + v->fill * v->half_bytes;
-    if (v->icon) {
-        v->icon->draw(v->icon->context, gpu, &v->box, v->seconds);
-        gpu->Disable(GPU_TEXTURE_2D);  // as the icon was asked to leave them
-        gpu->Enable(GPU_BLEND);
-        gpu->BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    }
-    if (v->builtin && v->box.size > 0) {
-        Builtin *b = v->builtin;
-        u32 at = b->address + v->fill * b->half_bytes;
-        for (u32 p = 0; p < b->part_count; p++) {
-            gpu->VertexPointer(8, at + b->base[p] * 8);
-            gpu->ColorPointer(8, at + b->base[p] * 8 + 4);
-            gpu->DrawElements(GPU_TRIANGLES, b->parts[p].triangles * 3, b->parts[p].index);
-        }
-    }
-    bool held = v->icon || v->builtin;  // an icon instead of the orb
-    for (u32 i = 0; i < v->instance_count; i++) {
-        const Instance *in = &v->instances[i];
-        if (held || in->mesh >= v->mesh_count || in->role == PART_ARM) continue;
-        const Mesh *m = &v->meshes[in->mesh];
-        gpu->VertexPointer(8, half + in->base * 8);
-        gpu->ColorPointer(8, half + in->base * 8 + 4);
-        gpu->DrawElements(GPU_TRIANGLES, m->triangles * 3, m->index);
-    }
-    gpu->ColorPointer(0, 0);
+    draw_icon(v);
     v->cycles_draw += rdtsc() - t3;
-    if (!v->icon && !v->builtin) sprite(v);  // the X in the orb
     u8 in = (u8)(p * 255 + 0.5f);  // the layers' share (premultiplied: all four)
     if (p < 1) {  // the title's picture over what is drawn, as much as the menu is not in
         gpu->Transform(1, 0, 0);
@@ -1922,7 +2003,7 @@ bool view_begin(View *v, float seconds)
         gpu->End();
     }
     gpu->Disable(GPU_TEXTURE_2D);
-    gpu->Transform(1, 0, 0);  // the menu's own paint (drawn straight) stays put
+    v->straight_in = in;  // the menu's own paint, when drawn straight, moves and fades as the layers do
     gpu->BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);  // for the menu's paint
     v->in_triangles = false;
     return true;
@@ -1943,9 +2024,15 @@ void view_icon(View *v, u32 kind, const OVERLAY_ICON *custom, u32 speed)
     Builtin *builtin = NULL;
     if (kind < ICON_KINDS && (icon_specs[kind].xip || icon_specs[kind].file)) {
         builtin = &v->builtins[kind];
-        if (!builtin->tried) icon_load(v, kind, builtin);
+        if (!builtin->tried) {
+            // With little memory only the icon shown is kept.
+            for (u32 i = 0; i < ICON_KINDS && free_kb() < VIEW_SPARE_KB; i++)
+                if (i != kind) icon_free(v, &v->builtins[i]), v->builtins[i].tried = false;
+            icon_load(v, kind, builtin);
+        }
         if (!builtin->ok) builtin = NULL;
     }
+    if (!builtin && !custom) orb_want(v);
     note("gpu view: icon %u%s%s", kind, custom ? " " : "", custom ? custom->name : builtin || kind == OVERLAY_ICON_ORB ? "" : " (orb)");
     v->icon_kind = kind, v->icon = custom, v->builtin = builtin;
     v->prepared = false;  // the prepared frame was for the last icon
@@ -1958,7 +2045,7 @@ void view_sink(void *context, const float *a0, const float *b0, const float *c0,
     if (v->onto >= 0) onto_face(v, a), onto_face(v, b), onto_face(v, c);  // on the button it is about
     if (!v->in_triangles) v->gpu->Begin(GPU_TRIANGLES), v->in_triangles = true, v->sink_color = ~argb;
     if (argb != v->sink_color) {
-        u32 c2 = argb;
+        u32 c2 = faded(v, argb);
         if (v->layer) {  // premultiplied, as the layer is blended
             u32 al = argb >> 24;
             c2 = al << 24 | ((argb >> 16 & 255) * al / 255) << 16 | ((argb >> 8 & 255) * al / 255) << 8 | (argb & 255) * al / 255;
@@ -2071,4 +2158,192 @@ void view_end(View *v)
              v->cycles_draw * 10 / n / per_ms % 10, v->orb_triangles);
         v->frames = v->frame_ms = v->cpu_ms = 0;
     }
+}
+
+// --- the pictures of the low-memory menu (lite.c) ----------------------------------
+
+// The dash files a picture file was made from.
+static void lite_key(u8 xips[3][16])
+{
+    static const char *const names[3] = { DASH_DATA "settings3.xip", DASH_DATA "default.xip", DASH_DATA "mainmenu5.xip" };
+    for (int i = 0; i < 3; i++) {
+        HANDLE f = file_open(names[i]);
+        for (int k = 0; k < 16; k++) xips[i][k] = 0;
+        if (f) file_read(f, 0, xips[i], 16);
+        file_close(f);
+    }
+}
+
+bool view_baked(u32 width, u32 height)
+{
+    static LiteHead h;
+    u8 xips[3][16];
+    if (!lite_head(NULL, &h, width, height)) return false;
+    lite_key(xips);
+    for (int i = 0; i < 48; i++)
+        if (((u8 *)xips)[i] != ((u8 *)h.xips)[i]) return false;
+    // our own model of the pad may come later than the first time
+    return h.pictures[LITE_ICON + OVERLAY_ICON_PAD].w || !file_exists(VIEW_CACHE_DIR "\\pad.ovi");
+}
+
+typedef struct Bake { HANDLE file; u32 at; bool ok; LiteHead head; } Bake;
+
+// The part of a layer that is not clear, within r (x0 y0 x1 y1), at (x, y) on the screen.
+static void bake_picture(Bake *b, u32 index, const GPU_TEXTURE *t, const int *area, int x, int y)
+{
+    int width = (int)b->head.width - x, height = (int)b->head.height - y;  // the frame's layer goes a pixel past the screen
+    int r[4] = { area[0], area[1], area[2] < width ? area[2] : width, area[3] < height ? area[3] : height };
+    int lo[2] = { r[2], r[3] }, hi[2] = { r[0], r[1] };
+    for (int j = r[1]; j < r[3]; j++) {
+        const u32 *line = (const u32 *)t->pixels + j * t->width;
+        for (int i = r[0]; i < r[2]; i++) {
+            if (!line[i]) continue;
+            if (i < lo[0]) lo[0] = i;
+            if (i >= hi[0]) hi[0] = i + 1;
+            if (j < lo[1]) lo[1] = j;
+            if (j >= hi[1]) hi[1] = j + 1;
+        }
+    }
+    if (hi[0] <= lo[0] || !b->ok) return;
+    u32 w = hi[0] - lo[0], h = hi[1] - lo[1], used = 0, lines = LITE_BUFFER / (w * 4);
+    b->head.pictures[index] = (LitePicture){ x + lo[0], y + lo[1], w, h, b->at };
+    u32 *buffer = render_alloc(LITE_BUFFER);
+    b->ok = buffer != NULL && lines;
+    for (u32 j = 0; j < h && b->ok; j++) {
+        copy(buffer + used * w, (const u32 *)t->pixels + (lo[1] + j) * t->width + lo[0], w * 4);
+        if (++used < lines && j + 1 < h) continue;
+        b->ok = file_write(b->file, b->at, buffer, used * w * 4);
+        b->at += used * w * 4, used = 0;
+    }
+    if (buffer) render_free(buffer);
+}
+
+static bool bake_icons(View *v, Bake *b)
+{
+    const GPU *gpu = v->gpu;
+    const Screen *s = v->screen;
+    bool ok = orb_want(v);
+    if (!ok) return false;
+    float size = v->box.size * 1.2f;
+    int x0 = (int)(v->box.x + v->box.size / 2 - size / 2), y0 = (int)(v->box.y + v->box.size / 2 - size / 2);
+    int x1 = x0 + (int)size, y1 = y0 + (int)size;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)s->width) x1 = s->width;
+    if (y1 > (int)s->height) y1 = s->height;
+    u32 w = x1 - x0, h = y1 - y0;
+    GPU_TEXTURE big = { 0 }, small = { 0 };
+    ok = gpu->TexImage2D(&small, GPU_RGBA8, w, h, NULL) && gpu->TexImage2D(&big, GPU_RGBA8, 2 * w, 2 * h, NULL);
+    for (u32 kind = 0; ok && kind < ICON_KINDS; kind++) {
+        view_icon(v, kind, NULL, 0);
+        if (kind != OVERLAY_ICON_ORB && !v->builtin) continue;
+        prepare(v, 0);
+        GPU_SURFACE target = { big.address, big.pitch, big.width, big.height, 32, 1 };
+        ok = gpu->BeginFrame(&target);
+        if (!ok) break;
+        gpu->Clear(GPU_COLOR_BUFFER_BIT);
+        gpu->Enable(GPU_BLEND);
+        gpu->BlendFunc(GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        gpu->Transform(2, -2 * x0, -2 * y0);
+        draw_icon(v);
+        ok = gpu->EndFrame() && downsample(v, &big, &small);
+        int all[4] = { 0, 0, (int)w, (int)h };
+        if (ok) bake_picture(b, LITE_ICON + kind, &small, all, x0, y0), ok = b->ok;
+        if (v->builtin) icon_free(v, v->builtin);  // one at a time in memory
+    }
+    if (big.pixels) gpu->DeleteTexture(&big);
+    if (small.pixels) gpu->DeleteTexture(&small);
+    return ok;
+}
+
+// The menu's still parts, drawn once by the CPU for this size of screen.
+// paint: the menu's own (the pods with their letters, LT and RT).
+bool view_bake(u32 width, u32 height, void (*paint)(View *, const Screen *), bool (*stop)(void))
+{
+    Screen screen = { NULL, width * 4, width, height, 32 };
+    View *v = ExAllocatePool(sizeof(View));
+    Bake *b = ExAllocatePool(sizeof(Bake));
+    char path[96];
+    u32 t0 = KeTickCount;
+    lite_path(path, width, height);
+    dir_make(VIEW_CACHE_DIR);
+    HANDLE file = v && b ? file_create(path) : NULL;
+    if (!file) {
+        if (v) ExFreePool(v);
+        if (b) ExFreePool(b);
+        return false;
+    }
+    *v = (View){ 0 };
+    *b = (Bake){ file, sizeof(LiteHead), true };
+    b->ok = file_write(file, 0, &b->head, sizeof b->head);  // no magic yet
+    v->gpu = soft_gpu(stop), v->screen = &screen, v->speed = 1, v->onto = -1, v->part = -1, v->fade = 1, v->ss = 2;
+    v->layout = cache_layout(width, height);
+    orb_view(v);
+    lite_key(b->head.xips);
+    b->head.version = LITE_VERSION, b->head.width = width, b->head.height = height;
+    HANDLE settings = file_open(DASH_DATA "settings3.xip");
+    Xip xip;
+    bool open = settings && xip_open(&xip, settings);
+    bool ok = open && scene_batch(&xip, frame_meshes, &frame_camera, &v->layout.frame, &v->frame);
+    if (ok) find_buttons(v, &xip), find_slots(v, &xip);
+    if (open) xip_close(&xip);
+    file_close(settings);
+    ok = ok && v->have_buttons && v->slot_count && make_frame_layer(v) && v->menu_layer.pixels;
+
+    // the frame, with what never changes on it
+    int all[4] = { 0, 0, (int)v->frame_w, (int)v->frame_h };
+    ok = ok && view_menu_begin(v);
+    if (ok) {
+        view_menu_part(v, 0);
+        paint(v, &screen);
+        ok = view_menu_end(v);
+    }
+    if (ok) {
+        u32 *under = v->frame_layer.pixels;
+        const u32 *over = v->menu_layer.pixels;
+        for (u32 i = 0; i < v->frame_w * v->frame_h; i++) {
+            u32 left = 255 - (over[i] >> 24), out = 0;
+            if (!over[i]) continue;
+            for (int k = 0; k < 32; k += 8) {
+                u32 c = (over[i] >> k & 255) + (under[i] >> k & 255) * left / 255;
+                out |= (c > 255 ? 255 : c) << k;
+            }
+            under[i] = out;
+        }
+        bake_picture(b, LITE_FRAME, &v->frame_layer, all, v->frame_x, v->frame_y);
+    }
+    // each menu button, plain and lit
+    for (u32 i = 0; ok && i < 2 * v->slot_count; i++) {
+        ok = view_menu_begin(v);
+        if (!ok) break;
+        view_menu_part(v, 0);  // what the last one drew goes
+        view_slot(v, i / 2, i & 1);
+        ok = view_menu_end(v);
+        const float *p = v->part_box[0];
+        int r[4] = { (int)p[0] - 2, (int)p[1] - 2, (int)p[2] + 3, (int)p[3] + 3 };
+        r[0] = r[0] < 0 ? 0 : r[0], r[1] = r[1] < 0 ? 0 : r[1];
+        r[2] = r[2] > all[2] ? all[2] : r[2], r[3] = r[3] > all[3] ? all[3] : r[3];
+        if (ok) bake_picture(b, LITE_SLOT + i, &v->menu_layer, r, v->frame_x, v->frame_y);
+    }
+    b->head.slot_count = v->slot_count;
+    for (u32 i = 0; i < v->slot_count; i++) {
+        const typeof(v->slots[0]) *s = &v->slots[i];
+        LiteSlot *o = &b->head.slots[i];
+        o->x0 = s->x0, o->x1 = s->x1, o->y = s->y, o->h = s->h, o->focal = s->focal;
+        for (int k = 0; k < 3; k++) o->origin[k] = s->origin[k], o->across[k] = s->across[k], o->down[k] = s->down[k];
+    }
+    u32 t1 = KeTickCount;
+    GPU_TEXTURE *done[] = { &v->menu_big, &v->menu_layer, &v->frame_layer };
+    for (int i = 0; i < 3; i++)
+        if (done[i]->pixels) v->gpu->DeleteTexture(done[i]);
+    ok = ok && b->ok && bake_icons(v, b) && b->ok;
+    b->head.magic = LITE_MAGIC;  // written last: a file cut short is never read
+    ok = ok && file_write(file, 0, &b->head, sizeof b->head);
+    if (!ok) file_discard(file);
+    file_close(file);
+    note("menu pictures %ux%u %s: frame and buttons %u ms, icons %u ms, %u KB", width, height, ok ? "made" : "NOT made", t1 - t0,
+         KeTickCount - t1, b->at / 1024);
+    view_close(v);
+    ExFreePool(b);
+    return ok;
 }
