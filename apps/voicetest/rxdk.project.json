@@ -1,0 +1,25 @@
+{
+  "name": "voicetest",
+  "defaultConfiguration": "Release",
+  "configurations": {
+    "Release": {
+      "configuration": "release",
+      "sources": ["main.cpp"],
+      "libraries": ["libxapi.lib", "libd3d8.lib", "libxgraphics.lib", "libdsound.lib", "libxvoice.lib", "libkernel.lib", "libc.lib", "libcpp.lib", "libcompat.lib"],
+      "createIso": false,
+      "imageBuild": {
+        "stackSize": 65536,
+        "noLogo": true,
+        "debug": false,
+        "noLibWarn": true,
+        "limitMemory": false,
+        "dontModifyHardDisk": false,
+        "dontMountUtilityDrive": true,
+        "testId": "0x4E490003",
+        "testName": "voicetest",
+        "testVersion": "1"
+      },
+      "outputDir": "out"
+    }
+  }
+}
