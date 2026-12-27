@@ -230,6 +230,7 @@ bool menu_open(void) { return overlay && overlay->paused_ms(); }
 
 volatile bool osd_on;
 volatile u32 osd_corner = CORNER_BOTTOM;
+volatile u32 osd_overscan;
 static volatile bool changed;  // on the tab, not saved yet
 static volatile u32 changed_ms;
 
@@ -241,8 +242,12 @@ void settings_save(void)
 {
     if (!changed || (menu_open() && KeTickCount - changed_ms < 1000)) return;
     changed = false;  // before they are read: a change now is saved next time
-    const INI_SETTING settings[] = { { "PERF_OSD", osd_on ? "True" : "False" }, { "PERF_CORNER", corner_values[osd_corner] } };
-    if (!ini_save(settings, 2)) note("settings NOT saved in plugins.ini");
+    char overscan[12];
+    put_number(overscan, osd_overscan);
+    const INI_SETTING settings[] = { { "PERF_OSD", osd_on ? "True" : "False" },
+                                     { "PERF_CORNER", corner_values[osd_corner] },
+                                     { "PERF_OVERSCAN", overscan } };
+    if (!ini_save(settings, sizeof settings / sizeof *settings)) note("settings NOT saved in plugins.ini");
 }
 
 char *put(char *out, const char *s)
@@ -276,12 +281,12 @@ char *put_rate(char *out, u32 bytes_s)
 static void percent(char *out, u32 v_x10) { put(put_tenths(out, v_x10), " %"); }
 static void millis(char *out, u32 v_x10) { put(put_tenths(out, v_x10), " ms"); }
 
-enum { ROW_BOX, ROW_CORNER };  // the active rows, first on the tab
+enum { ROW_BOX, ROW_CORNER, ROW_OVERSCAN };  // the active rows, first on the tab
 
 static unsigned long fill(void *context, OVERLAY_ROW *rows, unsigned long max)
 {
     (void)context;
-    if (max < 16) return 0;
+    if (max < 17) return 0;
     // The title's last second before the pause, not the overlay's: taken at
     // the first fill of each pause and kept (the ring holds only PERF_WINDOWS
     // seconds, all after the pause once the menu has been open that long).
@@ -295,6 +300,8 @@ static unsigned long fill(void *context, OVERLAY_ROW *rows, unsigned long max)
     rows[n++].hint = "[A] figures in a corner while the game runs";  // ROW_BOX
     rows[n].name = "Box position", put(rows[n].value, corner_names[osd_corner]), rows[n].active = true;
     rows[n++].hint = "Left / right: the corner the box is in";  // ROW_CORNER
+    rows[n].name = "Box overscan", put(put_number(rows[n].value, osd_overscan), " %"), rows[n].active = true;
+    rows[n++].hint = "Left / right: moves the box in, for a\nscreen that cuts off the edges";  // ROW_OVERSCAN
     if (!have) {
         rows[n].name = "Figures", put(rows[n].value, "none yet");
         return n + 1;
@@ -330,11 +337,19 @@ static void adjust(void *context, unsigned long row, int step)
     static const u8 around[4] = { 0, 1, 3, 2 };  // clockwise from the top left; its own inverse
     if (row == ROW_BOX) osd_on = !osd_on;
     else if (row == ROW_CORNER) osd_corner = around[(around[osd_corner] + step) & 3];
-    else return;
+    else if (row == ROW_OVERSCAN) {
+        u32 to = osd_overscan + (u32)step;  // below 0 wraps to a large one
+        if (to > OVERSCAN_MAX) return;
+        osd_overscan = to;
+    } else return;
     changed_ms = KeTickCount, changed = true;
 }
 
-static void press(void *context, unsigned long row) { adjust(context, row, 1); }
+static void press(void *context, unsigned long row)
+{
+    if (row == ROW_OVERSCAN && osd_overscan == OVERSCAN_MAX) adjust(context, row, -OVERSCAN_MAX);  // A goes round
+    else adjust(context, row, 1);
+}
 
 static OVERLAY_TAB tab = { "PERF", OVERLAY_ICON_CONSOLE, NULL, fill, press, adjust, NULL, 0, NULL };
 
@@ -376,6 +391,8 @@ NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
     osd_on = ini_bool(ini, "PERF_OSD", false);
     ULONG corner;
     if (ini_choice(ini_value(ini, "PERF_CORNER"), corner_values, 4, &corner)) osd_corner = corner;
+    ULONG overscan;
+    if (ini_number(ini_value(ini, "PERF_OVERSCAN"), &overscan)) osd_overscan = overscan < OVERSCAN_MAX ? overscan : OVERSCAN_MAX;
     ini_free(ini);
     if (!publish()) return STATUS_UNSUCCESSFUL;
     titlehook_install(info, title_loaded);  // the tab only; the figures run without it

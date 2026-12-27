@@ -1,6 +1,6 @@
 // osd.c: the figures in a small box in a corner of the RUNNING title (MangoHud
-// style), switched and placed on the overlay's PERF tab (PERF_OSD, PERF_CORNER
-// in plugins.ini). It measures, so it must cost next to nothing:
+// style), switched and placed on the overlay's PERF tab (PERF_OSD, PERF_CORNER,
+// PERF_OVERSCAN in plugins.ini). It measures, so it must cost next to nothing:
 //
 //   - twice a second a thread (normal priority, asleep in between) draws the
 //     box with the CPU (the dash's font, overlay/font.c) straight into one of two
@@ -35,7 +35,12 @@
 //     [1] the one shown now. Its place in CDevice differs between XDKs: found
 //     by its neighbours (find_frame_buffers).
 //     D3DSurface: Common, Data (GPU address), Lock, Format, Size (width-1,
-//     height-1 and pitch/64-1, when not 0).
+//     height-1 and pitch/64-1, when not 0);
+//   - the first XDKs (Halo: D3D8 1.0.3925) differ: the frame buffers are
+//     surfaces inside CDevice, right after their count, and the copy objects
+//     (handles 0x10, class 0x9F, and 0x11, class 0x62) are on subchannels 3
+//     and 4 (find_early_frame_buffers). They make no beta, colour key or null
+//     object either: ours are added (make_blend).
 #include "../overlay/overlay.h"
 #include "api.h"
 #include "perf.h"
@@ -67,6 +72,10 @@ static volatile u32 picture_w, picture_h, picture_pitch, picture_bpp;
 static volatile u32 target_height = 480, target_bpp = 32;
 
 static void sleep_ms(u32 ms);
+
+static volatile int frame_buffers = -1;  // word index of m_pFrameBuffer in CDevice; -1 not found
+static bool early;                       // it holds the surfaces themselves, not pointers (the first XDKs)
+static volatile bool look = true;        // set by the thread: present() may search (again)
 
 static void free_pictures(void)
 {
@@ -199,6 +208,11 @@ static VOID NTAPI osd_thread(PVOID context)
             shown = 0;
             continue;
         }
+        if (frame_buffers < 0) {  // nowhere to show a picture: none is made
+            static int looks;
+            if (looks < 60) looks++, look = true;  // for half a minute: a search costs the title time
+            continue;
+        }
         if (!font_ok) {
             if (!(font_ok = font_open(&font, FONT_BODY))) continue;
             font_cache(&font);  // glyphs kept in memory: no file reads twice a second
@@ -211,8 +225,6 @@ static VOID NTAPI osd_thread(PVOID context)
 }
 
 // --- the presents (the title's thread, any IRQL) -----------------------------------
-
-static int frame_buffers = -1;  // word index of m_pFrameBuffer in CDevice; -1 not looked, -2 not found
 
 /* The see-through box, as the XDK's SetCopyRectsState does it, in two copies:
  * the whole picture blended with one opacity (BLEND_AND, a beta object's
@@ -228,6 +240,7 @@ static int frame_buffers = -1;  // word index of m_pFrameBuffer in CDevice; -1 n
 #define PFIFO_RAMHT (*(volatile u32 *)(NV2A + 0x2210))
 #define RAMIN (NV2A + 0x700000)
 #define OPTIONS 4  // the subchannel D3D binds these on, anew before each use
+#define OPTIONS_EARLY 5  // the first XDKs have 4 in use, and nothing on 5
 #define CLASS_BETA 0x12
 #define CLASS_NULL 0x30
 #define CLASS_KEY 0x57
@@ -259,9 +272,8 @@ static bool readable(u32 address) { return address >= 0x10000u && MmIsAddressVal
 // pattern: a count of 2 or 3 just before, the render target 2-6 words before
 // equal to [0] (XDKs differ in what lies between), and [0] and [1] surfaces at
 // different addresses.
-static void find_frame_buffers(const u32 *device)
+static bool find_frame_buffers(const u32 *device)
 {
-    frame_buffers = -2;
     for (int i = 6; i < 8192; i++) {  // CDevice is large: its render state comes first
         if (!MmIsAddressValid((PVOID)&device[i + 2])) break;
         u32 a = device[i], b = device[i + 1], count = 0;
@@ -273,24 +285,129 @@ static void find_frame_buffers(const u32 *device)
         if (!target) continue;
         u32 da = ((const u32 *)a)[1] & 0x0FFFFFFF, db = ((const u32 *)b)[1] & 0x0FFFFFFF;
         if (!da || !db || da == db) continue;
-        frame_buffers = i;
         note("osd: D3D's frame buffers at device + %x: %u of them, drawn %x, shown %x", i * 4, count, da, db);
-        return;
+        frame_buffers = i;
+        return true;
     }
-    note("osd: D3D's frame buffers not found (device %x): no box", (u32)device);
+    return false;
+}
+
+// The class of one of the title's graphics objects, 0 without it.
+static u32 object_class(u32 wanted)
+{
+    u32 table = PFIFO_RAMHT, bytes = 0x1000u << (table >> 16 & 3);
+    volatile u32 *entry = (volatile u32 *)(RAMIN + ((table >> 4 & 0x1F) << 12));
+    for (u32 i = 0; i < bytes / 8; i++) {
+        u32 context = entry[i * 2 + 1];
+        if (entry[i * 2] == wanted && context & 0x80000000u && (context >> 16 & 3) == 1)
+            return *(volatile u32 *)(RAMIN + ((context & 0xFFFF) << 4)) & 0xFF;
+    }
+    return 0;
+}
+
+// The first XDKs' D3D makes no beta, colour key or null object. Added the way it
+// makes its own (CMiniport::InitObject): 16 bytes of the GPU's instance memory
+// from its next-free mark, which moves on, and an entry in the object table, for
+// a small handle at the index of the same number. CMiniport lies in CDevice: the
+// registers' address first, the mark (in 16 bytes) at +0x1A0. Only into memory
+// and entries that are empty; anything unexpected leaves the box solid.
+#define HANDLE_BETA 0x60u
+#define HANDLE_KEY 0x61u
+#define HANDLE_NULL 0x62u
+#define MARK (0x1A0 / 4)
+static u32 blend_contexts[3];
+
+static volatile u32 *object_table(void) { return (volatile u32 *)(RAMIN + ((PFIFO_RAMHT >> 4 & 0x1F) << 12)); }
+
+static void make_blend(u32 *device)
+{
+    static const u8 classes[3] = { CLASS_BETA, CLASS_KEY, CLASS_NULL };
+    volatile u32 *entry = object_table();
+    u32 last = entry[0x11 * 2 + 1], used = last & 0xFFFF, *mark = NULL;
+    beta_object = key_object = null_object = 0;
+    if (entry[0x10 * 2] != 0x10 || entry[0x11 * 2] != 0x11) goto unknown;
+    for (int i = 0; i < 8192 && !mark; i++) {
+        if (!MmIsAddressValid(&device[i + MARK])) break;
+        if (device[i] == NV2A && device[i + MARK] > used && device[i + MARK] < used + 0x400) mark = &device[i + MARK];
+    }
+    if (!mark) goto unknown;
+    u32 at = *mark;
+    volatile u32 *memory = (volatile u32 *)(RAMIN + (at << 4));
+    for (int i = 0; i < 3 * 4; i++)
+        if (memory[i]) goto unknown;
+    for (u32 i = 0; i < 3; i++)
+        if (entry[(HANDLE_BETA + i) * 2 + 1] & 0x80000000u) goto unknown;
+    *mark = at + 3;
+    for (u32 i = 0; i < 3; i++) {
+        memory[i * 4] = classes[i];
+        if (memory[i * 4] != classes[i]) goto unknown;  // no memory there
+    }
+    for (u32 i = 0; i < 3; i++) {
+        blend_contexts[i] = (last & 0xFFFF0000u) | (at + i);
+        entry[(HANDLE_BETA + i) * 2] = HANDLE_BETA + i;
+        entry[(HANDLE_BETA + i) * 2 + 1] = blend_contexts[i];
+    }
+    beta_object = HANDLE_BETA, key_object = HANDLE_KEY, null_object = HANDLE_NULL;
+    note("osd: beta, colour key and null objects added at %x: the box is see-through", at << 4);
+    return;
+unknown:
+    note("osd: no place for the blend objects (last object %x, mark %x): the box is solid", used, mark ? *mark : 0);
+}
+
+// A title that makes its device again gets a new, empty table: a copy naming
+// objects that are gone would hang the GPU.
+static bool blend_there(void)
+{
+    volatile u32 *entry = object_table();
+    for (u32 i = 0; i < 3; i++)
+        if (entry[(HANDLE_BETA + i) * 2] != HANDLE_BETA + i || entry[(HANDLE_BETA + i) * 2 + 1] != blend_contexts[i]) return false;
+    return true;
+}
+
+// The first XDKs' CDevice: the count, then that many surfaces of 6 words, alike
+// but for Data. Taken only with the two copy objects under the handles that D3D
+// binds on subchannels 3 and 4: a copy sent to another object would hang the GPU.
+#define SURFACE_WORDS 6
+static bool find_early_frame_buffers(const u32 *device)
+{
+    if (object_class(0x10) != 0x9F || object_class(0x11) != 0x62) return false;
+    for (int i = 6; i < 8192; i++) {
+        const u32 *a = &device[i], *b = a + SURFACE_WORDS;
+        if (!MmIsAddressValid((PVOID)&b[SURFACE_WORDS])) break;
+        if (a[-1] != 2 && a[-1] != 3) continue;
+        if ((a[0] & 0x70000) != 0x50000 || (b[0] & 0x70000) != 0x50000) continue;  // D3DCOMMON_TYPE_SURFACE
+        if (!a[4] || a[4] != b[4] || a[3] != b[3]) continue;
+        u32 da = a[1] & 0x0FFFFFFF, db = b[1] & 0x0FFFFFFF;
+        if (!da || !db || da == db) continue;
+        note("osd: D3D's frame buffers inside the device at %x: %u of them, drawn %x, shown %x", i * 4, a[-1], da, db);
+        early = true;
+        frame_buffers = i;
+        return true;
+    }
+    return false;
 }
 
 static void present(void)
 {
-    u32 now = shown;
-    if (!(now & 0x100) || menu_open()) return;
+    if (!osd_on || menu_open()) return;
     u32 at = *(volatile u32 *)D3D_DEVICE_AT;
     if (!readable(at)) return;
     u32 *device = *(u32 **)at;
     if (!readable((u32)device)) return;
-    if (frame_buffers == -1) find_frame_buffers(device), find_blend();
-    if (frame_buffers < 0) return;
-    u32 next = device[frame_buffers];  // [0]: the frame this present shows
+    if (frame_buffers < 0) {
+        if (!look) return;
+        look = false;
+        if (!find_frame_buffers(device) && !find_early_frame_buffers(device)) {
+            static bool told;
+            if (!told) note("osd: D3D's frame buffers not found (device %x): no box", (u32)device);
+            told = true;
+            return;
+        }
+        if (early) make_blend(device);
+        else find_blend();
+    }
+    // [0]: the frame this present shows
+    u32 next = early ? (u32)&device[frame_buffers] : device[frame_buffers];
     if (!readable(next)) return;
     const u32 *surface = (const u32 *)next;
     u32 size = surface[4], width, height, pitch;
@@ -301,42 +418,51 @@ static void present(void)
     }
     u32 bpp = pitch >= width * 4 ? 32 : 16;
     target_height = height, target_bpp = bpp;
+    u32 now = shown;
+    if (!(now & 0x100)) return;  // no picture yet
     u32 pw = picture_w, ph = picture_h;
     if (picture_bpp != bpp || pw > width || ph > height) return;
     u32 corner = osd_corner;
-    u32 x = corner & CORNER_RIGHT ? width - pw : 0, y = corner & CORNER_BOTTOM ? height - ph : 0;
+    // Away from the edges, for a screen that crops them; never past the far side.
+    u32 x = width * osd_overscan / 100, y = height * osd_overscan / 100;
+    if (x > width - pw) x = width - pw;
+    if (y > height - ph) y = height - ph;
+    if (corner & CORNER_RIGHT) x = width - pw - x;
+    if (corner & CORNER_BOTTOM) y = height - ph - y;
 
     u32 *put = (u32 *)device[0], *threshold = (u32 *)device[1];
     if (!readable((u32)put) || put >= threshold) return;  // below it, D3D keeps 128 words free
+    if (early && null_object && !blend_there()) make_blend(device);
     bool blend = null_object != 0;
     // NV062_SET_COLOR_FORMAT_LE_R5G6B5, _X8R8G8B8_O8R8G8B8 (blends) or _A8R8G8B8
     u32 format = bpp == 16 ? 0x4 : blend ? 0x7 : 0xA;
 #define METHOD(count, subchannel, method) ((u32)(count) << 18 | (u32)(subchannel) << 13 | (method))
-    *put++ = METHOD(4, 3, 0x300);  // subchannel 3 (0x62): format, pitch, source, destination
+    u32 surfaces = early ? 4 : 3, copy = early ? 3 : 2, options = early ? OPTIONS_EARLY : OPTIONS;  // subchannels
+    *put++ = METHOD(4, surfaces, 0x300);  // 0x62: format, pitch, source, destination
     *put++ = format;
     *put++ = picture_pitch | pitch << 16;
     *put++ = picture_physical[now & 0xFF];
     *put++ = surface[1] & 0x0FFFFFFF;
     if (blend) {
-        *put++ = METHOD(1, OPTIONS, 0), *put++ = beta_object;
-        *put++ = METHOD(1, OPTIONS, 0x300), *put++ = OPACITY;
-        *put++ = METHOD(1, 2, 0x194), *put++ = beta_object;
-        *put++ = METHOD(1, 2, 0x2FC), *put++ = 2;  // BLEND_AND
-        *put++ = METHOD(3, 2, 0x300), *put++ = 0, *put++ = x | y << 16, *put++ = pw | ph << 16;
-        *put++ = METHOD(1, OPTIONS, 0), *put++ = key_object;
-        *put++ = METHOD(2, OPTIONS, 0x300);  // format (A16R5G6B5 or A8R8G8B8), colour
+        *put++ = METHOD(1, options, 0), *put++ = beta_object;
+        *put++ = METHOD(1, options, 0x300), *put++ = OPACITY;
+        *put++ = METHOD(1, copy, 0x194), *put++ = beta_object;
+        *put++ = METHOD(1, copy, 0x2FC), *put++ = 2;  // BLEND_AND
+        *put++ = METHOD(3, copy, 0x300), *put++ = 0, *put++ = x | y << 16, *put++ = pw | ph << 16;
+        *put++ = METHOD(1, options, 0), *put++ = key_object;
+        *put++ = METHOD(2, options, 0x300);  // format (A16R5G6B5 or A8R8G8B8), colour
         *put++ = bpp == 16 ? 1 : 3, *put++ = bpp == 16 ? 0xFFFF0000u | BACKGROUND_565 : BACKGROUND;
-        *put++ = METHOD(1, 2, 0x184), *put++ = key_object;
-        *put++ = METHOD(1, 2, 0x2FC), *put++ = 0;  // SRCCOPY_AND: minds the key
+        *put++ = METHOD(1, copy, 0x184), *put++ = key_object;
+        *put++ = METHOD(1, copy, 0x2FC), *put++ = 0;  // SRCCOPY_AND: minds the key
     }
-    *put++ = METHOD(3, 2, 0x300);  // subchannel 2 (0x5F): point in, point out, size
+    *put++ = METHOD(3, copy, 0x300);  // 0x5F: point in, point out, size
     *put++ = 0;
     *put++ = x | y << 16;
     *put++ = pw | ph << 16;
     if (blend) {
-        *put++ = METHOD(1, 2, 0x2FC), *put++ = 3;  // SRCCOPY
-        *put++ = METHOD(1, 2, 0x184), *put++ = null_object;
-        *put++ = METHOD(1, 2, 0x194), *put++ = null_object;
+        *put++ = METHOD(1, copy, 0x2FC), *put++ = 3;  // SRCCOPY
+        *put++ = METHOD(1, copy, 0x184), *put++ = null_object;
+        *put++ = METHOD(1, copy, 0x194), *put++ = null_object;
     }
     device[0] = (u32)put;
 }

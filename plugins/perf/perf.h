@@ -20,6 +20,8 @@ void note(const char *text, ...);  // overlay/log.c: a line to E:\Cerbios\perf.l
 enum { CORNER_RIGHT = 1, CORNER_BOTTOM = 2 };  // neither: top left
 extern volatile bool osd_on;
 extern volatile u32 osd_corner;
+#define OVERSCAN_MAX 10
+extern volatile u32 osd_overscan;  // percent of the picture kept free at each edge, 0 to OVERSCAN_MAX
 // Writes what the tab changed to plugins.ini, once the menu closes or a second
 // after the last change. Passive level, called again and again (osd_thread).
 void settings_save(void);

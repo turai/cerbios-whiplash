@@ -327,7 +327,7 @@ network speed each way, measured in 1 s windows. They are:
 - on the overlay's PERF tab
 - in a small box in a corner of the running game, MangoHud style
 
-**Settings**, also on the PERF tab's first two rows:
+**Settings**, also on the PERF tab's first three rows:
 
 - `PERF_OSD = True`: shows the box.
 - `PERF_CORNER = TopLeft`, `TopRight`, `BottomLeft` or `BottomRight`.
@@ -335,6 +335,8 @@ network speed each way, measured in 1 s windows. They are:
 **The box needs** `EnableScreenshots` or `InAppLCDEnable` on in Cerbios (it is
 drawn at Cerbios' frame hook), and the stock dashboard's font on C:. It does not
 need the overlay plugin. After the overlay closes, the box comes back about a second
+- `PERF_OVERSCAN = 0` to `10` (percent): moves the box in from the edges, for a
+  screen that cuts them off. 0 is right in the corner.
 later, once it has measured a full second of the game itself.
 
 **The Net line** means that `netcore` runs the network, not that there is
