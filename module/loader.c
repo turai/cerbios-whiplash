@@ -523,6 +523,39 @@ static u8 __attribute__((fastcall)) raise_with_disk_idle(u8 irql)
     return previous;
 }
 
+// The kernel hands out contiguous memory (what the GPU needs) below 64 MB only,
+// whatever is asked for, also on a 128 MB console. With this, a request whose
+// lowest address is 64 MB or more, which could never be met, gets memory from
+// there (plugins/highmem.h). Every other request is treated as before: titles
+// whose D3D reaches only 64 MB (Halo) ask for memory "anywhere". The code goes
+// into unused bytes of the kernel, so it needs nothing of ours when a quick
+// reboot keeps the kernel's code.
+static void allow_high_memory(const CERBIOS_BUILD *build)
+{
+    static const u8 stock[5] = { 0x3B, 0xF1, 0x89, 0x45, 0xF4 };  // cmp esi, ecx; mov [ebp-0Ch], eax
+    u8 code[16] = {
+        0xF6, 0xC4, 0x40,              // test ah, 40h: eax is the lowest page, 4000h is 64 MB
+        0x74, 0x05,                    // jz +5
+        0xB9, 0, 0, 0, 0,              // mov ecx, the last page a title may have
+        0x89, 0x45, 0xF4, 0x3B, 0xF1,  // the two moved ones; the flags are the caller's next test
+        0xC3,
+    };
+    u32 memory[9] = { sizeof memory };  // MM_STATISTICS: length, total pages, ...
+    if (MmQueryStatistics_fn()(memory) < 0 || memory[1] <= 0x4000) return;
+    u32 last = memory[1] - (0x4000 - 0x3FDF);  // the kernel's own margin
+    copy(code + 6, &last, 4);
+    u8 *site = (u8 *)build->contiguous_limit, *gap = (u8 *)build->text_gap;
+    for (u32 i = 0; i < sizeof stock; i++)
+        if (site[i] != stock[i]) return;  // done before a quick reboot, or not the code we know
+    for (u32 i = 0; i < sizeof code; i++)
+        if (gap[i]) return;
+    patch_bytes(gap, code, sizeof code);
+    u8 call[5] = { 0xE8 };
+    u32 displacement = (u32)gap - ((u32)site + 5);
+    copy(call + 1, &displacement, 4);
+    patch_bytes(site, call, sizeof call);
+}
+
 void NTAPI ModuleEntry(void *base)
 {
     (void)base;
@@ -532,6 +565,7 @@ void NTAPI ModuleEntry(void *base)
     // memory) does not: clear it before anything can use it (crashlog).
     static const u32 zero = 0;
     patch_bytes((void *)build->gap, &zero, sizeof zero);
+    allow_high_memory(build);
     u8 *site = (u8 *)build->title_start_call;
     if (*site == 0xE8 && (u32)site + 5 + *(u32 *)(site + 1) == build->title_start_setup)
         patch_branch(site, (void *)title_start);

@@ -44,13 +44,16 @@ typedef struct CERBIOS_BUILD {
                                          INAPPLCDENABLE or ENABLESCREENSHOTS); its in-app LCD reads and clears it */
     unsigned long disk_setup_raise[2]; /* cold boot, after the plugins are loaded: "call KfRaiseIrql" before Cerbios talks to the
                                          hard disk (UDMA mode) and the DVD drive past the disk driver's queue (loader.c) */
+    unsigned long contiguous_limit;   /* kernel, MmAllocateContiguousMemoryEx: just after "mov ecx, 0x3FDF" (64 MB), the 5 bytes
+                                         that compare with it (loader.c: allow_high_memory) */
+    unsigned long text_gap;           /* 16 unused bytes after the kernel's .text, taken by the loader for the above */
 } CERBIOS_BUILD;
 
 static const CERBIOS_BUILD cerbios_builds[] = {
     { "3.1.0", 0x8006B710u, 0x800420C0u, 0x80047FC4u, 0x80047FC8u, 0x80047FE0u, 0x80067636u, 0x80069A7Au,
       0x8006A3C7u, 0x8006796Cu, 0x8006A6D4u, 0x80067AF6u, 0x800689F7u, 0x80048340u, 0x8002D20Bu, 0x800126D0u,
       0x8002CED3u, 0x80023ECEu, 0x80023CEBu, 0x80048DC4u, 0x3Cu, 0x800420A4u, 0x1Cu, 0x8004316Cu,
-      { 0x8005928Fu, 0x800593A7u } },
+      { 0x8005928Fu, 0x800593A7u }, 0x80022563u, 0x8003E930u },
 };
 
 /* The running build, or 0. The version string is in the overlay, which is

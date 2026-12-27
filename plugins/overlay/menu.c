@@ -1321,9 +1321,10 @@ bool menu_bake(bool (*stop)(void))
     static u32 tried;  // one attempt each, unless it was interrupted
     u32 sizes[4][2] = { { 640, 480 }, { 720, 480 }, { 1280, 720 }, { 0, 0 } };
     MM_STATISTICS memory = { .Length = sizeof memory };
-    // Only where games do without the GPU view: 64 MB, or no gpu.dll.
+    // Where games do without the GPU view (64 MB, or no gpu.dll) all of them, else only
+    // the one a game was missing (Halo at 720p leaves no room below 64 MB).
     if (!sse_enabled() || !NT_SUCCESS(MmQueryStatistics(&memory))) return false;
-    if (memory.TotalPhysicalPages > 64 * 256 && gpu_mode && gpu_find()) return false;
+    if (memory.TotalPhysicalPages > 64 * 256 && gpu_mode && gpu_find()) sizes[0][0] = sizes[1][0] = sizes[2][0] = 0;
     HANDLE f = file_open(WANTED_FILE);
     if (f && !file_read(f, 0, sizes[3], 8)) sizes[3][0] = 0;
     file_close(f);

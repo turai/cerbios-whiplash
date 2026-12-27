@@ -34,6 +34,7 @@ echo "=== no DVD drive (DriveSetup 2), SMC reports open"; qemu-i386 "$W" "$W.e" 
 echo "=== Cerbios recovery (eject power-on, boot flags 0xA00): 0 plugins"; qemu-i386 "$W" "$W.e" 0 2 a00 | grep -cE "calling entry" | sed 's/^/plugins called: /' || true
 echo "=== tray-eject boot flag (0x40): 0 plugins"; qemu-i386 "$W" "$W.e" 0 2 248 | grep -cE "calling entry" | sed 's/^/plugins called: /' || true
 echo "=== warm reboot / IGR (boot flags 0x210): plugins load"; qemu-i386 "$W" "$W.e" 0 2 210 | grep -cE "calling entry" | sed 's/^/plugins called: /' || true
+echo "=== 64 MB: the contiguous memory limit stays"; qemu-i386 "$W" "$W.e" 0 2 210 1 | grep -E "contiguous|FAIL"
 echo "=== stale .loading flag"; touch "$W.e/Cerbios/Plugins/.loading"; qemu-i386 "$W" "$W.e" | grep -E "dbg|deleted|OK|FAIL"
 echo "=== next boot loads again"; qemu-i386 "$W" "$W.e" | grep -cE "thread terminated|PsCreate" | sed 's/^/plugin events: /'
 echo "=== no plugin dir"; rm -rf "$W.e/Cerbios/Plugins"; qemu-i386 "$W" "$W.e" | grep -E "dbg|OK|FAIL"

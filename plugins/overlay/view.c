@@ -1524,7 +1524,7 @@ View *view_open(const GPU *gpu, const Screen *screen)
     *v = (View){ 0 };
     v->gpu = gpu, v->screen = screen, v->speed = 1, v->onto = -1, v->part = -1, v->fade = 1;
     // Supersampled only past 64 MB: the big layers are ~15 MB each at 720p
-    // (and the kernel hands contiguous memory out below 64 MB anyway).
+    // (from above 64 MB where the loader and the title allow it: gpu.c).
     MM_STATISTICS memory = { sizeof(memory) };
     v->ss = NT_SUCCESS(MmQueryStatistics(&memory)) && memory.TotalPhysicalPages > 64 * 256 ? 2 : 1;
     v->layout = cache_layout(screen->width, screen->height);
@@ -1535,12 +1535,11 @@ View *view_open(const GPU *gpu, const Screen *screen)
     step[n++] = KeTickCount;
 
     u32 size = screen->pitch * screen->height;
-    v->ours = ok ? MmAllocateContiguousMemoryEx(size, 0, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    unsigned long ours = 0;
+    bool no_room = ok && !(v->ours = gpu->AllocMemory(size, &ours));
+    if (no_room) note("no %u KB in one piece for the menu's screen", size / 1024);
     ok = v->ours != NULL;
-    if (ok) {
-        v->buffer[0] = screen_start();
-        v->buffer[1] = (u32)MmGetPhysicalAddress(v->ours);
-    }
+    if (ok) v->buffer[0] = screen_start(), v->buffer[1] = ours;
 
     step[n++] = KeTickCount;
     bool cached = ok && cache_load(v);
@@ -1572,7 +1571,7 @@ View *view_open(const GPU *gpu, const Screen *screen)
     note("gpu view open, ms: background %u, our buffer %u, frame scene (or cache) %u, buttons %u, frame layer %u, cache written %u",
          step[0] - t0, step[1] - step[0], step[2] - step[1], step[3] - step[2], step[4] - step[3], step[5] - step[4]);
     note("gpu view %s in %u ms: frame %u triangles, %u KB free", ok ? "ready" : "failed", KeTickCount - t0, v->frame.count, free_kb());
-    short_of_memory = !ok && !v->failed && free_kb() < VIEW_SPARE_KB;
+    short_of_memory = !ok && !v->failed && (no_room || free_kb() < VIEW_SPARE_KB);
     if (!ok || v->failed) {
         view_close(v);
         return NULL;

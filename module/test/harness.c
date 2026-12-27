@@ -273,6 +273,8 @@ static __attribute__((noinline)) void run_thread(void)
 }
 static void NTAPI m_RtlInitAnsiString(ANSI_STRING *a, const char *s) { ansi_string(a, (char *)s); }
 static u8 NTAPI m_MmIsAddressValid(void *p) { u32 a = (u32)p; return (a >= 0x10000 && a < 0x13000) || (a >= 0x80010000 && a < 0x80070000); }
+static u32 total_pages = 0x8000;  /* 128 MB */
+static NTSTATUS NTAPI m_MmQueryStatistics(u32 *statistics) { statistics[1] = total_pages; return 0; }
 static u32 dbg_calls;
 static u32 m_DbgPrint(const char *s, ...) { dbg_calls++; out("  [dbg] "); out(s); return 0; }
 
@@ -296,7 +298,7 @@ static void build_kernel(void)
         {50, m_HalWriteSMBusValue}, {99, m_KeDelayExecutionThread}, {151, m_KeStallExecutionProcessor}, {198, m_NtFlushBuffersFile}, {236, m_NtWriteFile}, {165, m_MmAllocateContiguousMemory}, {166, m_MmAllocateContiguousMemoryEx}, {167, m_MmAllocateSystemMemory}, {172, m_MmFreeSystemMemory},
         {171, m_MmFreeContiguousMemory}, {178, m_MmPersistContiguousMemory}, {187, m_NtClose}, {190, m_NtCreateFile}, {202, m_NtOpenFile},
         {207, m_NtQueryDirectoryFile}, {211, m_NtQueryInformationFile}, {219, m_NtReadFile},
-        {174, m_MmIsAddressValid},
+        {174, m_MmIsAddressValid}, {181, m_MmQueryStatistics},
         {289, m_RtlInitAnsiString},
         {254, m_PsCreateSystemThread},         {255, m_PsCreateSystemThreadEx}, {258, m_PsTerminateSystemThread},
     };
@@ -309,6 +311,9 @@ static void build_kernel(void)
     *(u32 *)(site + 1) = b->title_start_setup - (b->title_start_call + 5);
     site[5] = 0xC3;
     orig[0] = 0xC3;
+    /* the kernel's contiguous memory limit: cmp esi, ecx; mov [ebp-0Ch], eax; here with a ret */
+    static const u8 limit[] = {0x3B,0xF1,0x89,0x45,0xF4,0xC3};
+    copy((void *)b->contiguous_limit, limit, sizeof limit);
     /* fake Cerbios SetFan (fanquiet): real first 16 bytes; the overclock
      * path stores 0xAA at FANRES, the normal path stores the percent */
     u8 head[] = {0x81,0x3D,0,0,0,0,0x80,0xF3,0xBF,0x2B,0x8A,0x4C,0x24,0x04,0x76,0x18}; /* cmp [cpu_hz], 734 MHz */
@@ -344,6 +349,16 @@ static void build_kernel(void)
     copy((void *)0x11000, code, sizeof code);
 }
 
+/* The last page MmAllocateContiguousMemoryEx may use for a request from this page up. */
+static u32 last_page(u32 lowest)
+{
+    u32 stored = lowest, last = 0x3FDF;
+    __asm__ volatile("push %%ebp; mov %%esp, %%ebp; sub $16, %%esp; call *%%edx; mov -12(%%ebp), %%eax; mov %%ebp, %%esp; pop %%ebp"
+                     : "+a"(stored), "+c"(last) : "d"(cerbios_builds[0].contiguous_limit) : "memory", "cc");
+    if (stored != lowest) die("the lowest page is not stored");
+    return last;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) die("usage: harness <E: dir> [tray]");
@@ -351,6 +366,7 @@ int main(int argc, char **argv)
     if (argc > 2) for (char *p = argv[2]; *p; p++) tray = tray * 16 + (*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10);
     if (argc > 3) drive_setup = (u8)(argv[3][0] - '0');
     if (argc > 4) for (char *p = argv[4]; *p; p++) boot_flags = boot_flags * 16 + (*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10);
+    if (argc > 5) total_pages = (u32)(argv[5][0] - '0') * 0x4000;  /* in 64 MB */
     trap_privileged();
     build_kernel();
     out("ModuleEntry\n");
@@ -358,6 +374,9 @@ int main(int argc, char **argv)
     const CERBIOS_BUILD *b = &cerbios_builds[0];
     u32 tgt = b->title_start_call + 5 + *(u32 *)(b->title_start_call + 1);
     if (tgt != (u32)title_start) die("hook site not redirected to title_start");
+    u32 high = total_pages > 0x4000 ? 0x7FDF : 0x3FDF;
+    out("last contiguous page, from 0: "); outx(last_page(0)); out(", from 64 MB: "); outx(last_page(0x4010)); out("\n");
+    if (last_page(0) != 0x3FDF || last_page(0x3FFF) != 0x3FDF || last_page(0x4000) != high || last_page(0x4010) != high) die("contiguous memory limit");
     out("phase 1 (via hooked call site)\n");
     ((void (*)(void))b->title_start_call)();
     if (*(u8 *)b->title_patch_site == 0xE8 && *(u8 *)(b->title_patch_site + 8) == 0x90) {

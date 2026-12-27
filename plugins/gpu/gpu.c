@@ -23,6 +23,7 @@
 // matrix, so vertices are surface pixels; no vertex program memory is used.
 #include "gpu.h"
 #include "../plugin.h"
+#include "../highmem.h"
 
 #define NV2A 0xFD000000u
 #define REG(offset) (*(volatile u32 *)(NV2A + (offset)))
@@ -67,6 +68,10 @@ static const u16 saved_registers[] = {
 
 // Kelvin (the 3D class) methods; D3D keeps it on subchannel 0.
 #define SUBCHANNEL 0
+#define NV097_WAIT_FOR_IDLE 0x110
+#define NV097_SET_CONTEXT_DMA_A 0x184       // textures (B, 0x188, is not used here)
+#define NV097_SET_CONTEXT_DMA_COLOR 0x194   // then ZETA 0x198
+#define NV097_SET_CONTEXT_DMA_VERTEX_A 0x19C
 #define NV097_SET_SURFACE_CLIP_HORIZONTAL 0x200
 #define NV097_SET_WINDOW_CLIP_TYPE 0x2B4        // 0: draw inside the rectangles
 #define NV097_SET_WINDOW_CLIP_HORIZONTAL 0x2C0  // 8 rectangles: xmin | xmax << 16 (inclusive); VERTICAL at 0x2E0
@@ -139,7 +144,7 @@ static const u16 saved_registers[] = {
 
 #define BUFFER_BYTES 65536
 #define BUFFER_WORDS (BUFFER_BYTES / 4)
-#define RESERVE_WORDS 64  // for the end of the frame: matrix restore and the jump back
+#define RESERVE_WORDS 96  // for the end of the frame: matrix restore, the title's objects and the jump back
 #define IDLE_TIMEOUT_MS 500
 
 int _fltused;  // the compiler's marker for x87 use (no C runtime here)
@@ -481,12 +486,27 @@ static void find_title_target(void)
     if (frames < 3) note("the title draws into %x (pitch %x, format %x, missing %x)", title_target[3][0], title_target[2][0], title_target[1][0], missing);
 }
 
+static bool reaches_high_memory(void);
+static bool can_widen(void);
+static bool widen(void);
+static void widen_end(void);
+static bool wide;       // this frame draws through the widened object
+static bool stay_wide;  // xemu only (EndFrame)
+
 // Above the low 4 MB (titles expect that to be theirs), write-combined:
 // not cached, so the GPU reads what we wrote after an sfence.
 static bool memory_ready(void)
 {
     if (memory) return true;
     memory = MmAllocateContiguousMemoryEx(2 * BUFFER_BYTES, 0x400000, 0x3FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (!memory && reaches_high_memory() && (memory = high_memory(2 * BUFFER_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE))) {
+        memory_physical = (u32)MmGetPhysicalAddress((PVOID)memory);
+        if (!read_dma_object()) {  // the pushbuffer's own object has its own limit
+            note("the pushbuffer ends at %x: no command buffers at %x", dma_limit, memory_physical);
+            MmFreeContiguousMemory((PVOID)memory);
+            memory = NULL;
+        }
+    }
     if (!memory) {
         note("no memory for the command buffers");
         return false;
@@ -494,6 +514,20 @@ static bool memory_ready(void)
     memory_physical = (u32)MmGetPhysicalAddress((PVOID)memory);
     buffer = memory, buffer_physical = memory_physical;
     return true;
+}
+
+// The handles every D3D gives its DMA objects over all of memory (CDevice's start).
+#define HANDLE_ALL 3u    // textures and vertices
+#define HANDLE_COLOR 9u  // the target
+#define HANDLE_ZETA 0xAu
+#define HANDLE_SPARE 0xBu  // made like the others, bound to nothing
+
+static void bind_objects(void (*put)(u32), u32 all, u32 color, u32 zeta)
+{
+    put(1 << 18 | SUBCHANNEL << 13 | NV097_WAIT_FOR_IDLE), put(0);
+    put(1 << 18 | SUBCHANNEL << 13 | NV097_SET_CONTEXT_DMA_A), put(all);
+    put(2 << 18 | SUBCHANNEL << 13 | NV097_SET_CONTEXT_DMA_COLOR), put(color), put(zeta);
+    put(1 << 18 | SUBCHANNEL << 13 | NV097_SET_CONTEXT_DMA_VERTEX_A), put(all);
 }
 
 static bool BeginFrame(const GPU_SURFACE *surface)
@@ -512,6 +546,10 @@ static bool BeginFrame(const GPU_SURFACE *surface)
         note("the GPU did not go idle (get %x put %x cache1 %x pgraph %x)", REG(CACHE1_DMA_GET), REG(CACHE1_DMA_PUT), REG(CACHE1_STATUS), REG(PGRAPH_STATUS));
         return false;
     }
+    if (!can_widen()) {
+        note("the title's GPU objects changed: no frame");  // what we draw with may lie above their limit
+        return false;
+    }
     title_put = REG(CACHE1_DMA_PUT);
     frame_start = now_ms();
     for (u32 i = 0; i < STATES; i++) state[i] = REG(state_registers[i]);
@@ -521,6 +559,7 @@ static bool BeginFrame(const GPU_SURFACE *surface)
     frame_errors = 0;
     save_state();
     ctx_save();
+    wide = widen();
     if (ctx_mode == CTX_OFF) find_title_target();
     if (frames < 3) note("idle after %u ms at %x; blend %x control0 %x csv0_d %x", now_ms() - t0, title_put, saved[2],
                          saved[13], saved[0]);
@@ -533,6 +572,7 @@ static bool BeginFrame(const GPU_SURFACE *surface)
     in_frame = true;
     Scissor(0, 0, target.width, target.height);
 
+    if (wide) bind_objects(word, HANDLE_SPARE, HANDLE_SPARE, HANDLE_SPARE);
     method(NV097_SET_SURFACE_CLIP_HORIZONTAL, 2);
     word(target.width << 16);
     word(target.height << 16);
@@ -641,9 +681,17 @@ static bool EndFrame(void)
             tail(target_commands[i]);
             for (u32 k = 0; k < target_commands[i] >> 18; k++) tail(title_target[i][k]);
         }
+    if (wide) {
+        if (ctx_mode == CTX_OFF)  // xemu: our arrays stay set until the title sets its own, and may lie above its limit
+            for (u32 slot = 0; slot <= 3; slot += 3) tail(1 << 18 | SUBCHANNEL << 13 | (NV097_SET_VERTEX_DATA_ARRAY_OFFSET + 4 * slot)), tail(0);
+        // Its target too, if the title's was not found: then the spare object stays under it, raised.
+        stay_wide = ctx_mode == CTX_OFF && !title_target_found;
+        bind_objects(tail, HANDLE_ALL, stay_wide ? HANDLE_SPARE : HANDLE_COLOR, HANDLE_ZETA);
+    }
     if (!failed) run();
     finish();
     restore_registers();
+    if (wide && !stay_wide) widen_end();
     ctx_restore();
     if (frame_errors && bad_frames++ < 12) note_state("frame refused");  // it shows whatever its memory held
     if (frames++ < 3 || failed) note("frame %u: %u words, %u ms", frames, words_run, now_ms() - frame_start);
@@ -907,6 +955,94 @@ static void Flush(void)
     if (in_frame && !failed && used) run();
 }
 
+// --- memory -----------------------------------------------------------------------
+
+/* The GPU reads and draws through the title's DMA objects, each with a limit.
+ * D3D makes those over all of memory with the same one: 0x7FFAFFF in most titles
+ * on a 128 MB console, 0x3FFAFFF in Halo's (D3D8 1.0.3925), where anything above
+ * 64 MB is a GPU error. The smallest of them counts, found in the object table. */
+#define PFIFO_RAMHT 0x2210
+#define WIDE_LIMIT 0x7FFAFFFu  // as later D3Ds set it on 128 MB
+
+// The object of one of D3D's small handles (they lie at the index of the same
+// number), as an offset in the GPU's registers; 0 if it is not one over memory.
+static u32 memory_object(u32 handle)
+{
+    u32 entry = RAMIN + ((REG(PFIFO_RAMHT) >> 4 & 0x1F) << 12) + handle * 8, context = REG(entry + 4);
+    if (REG(entry) != handle || !(context & 0x80000000u)) return 0;
+    u32 object = RAMIN + ((context & 0xFFFF) << 4);
+    return (REG(object) & 0xFFF) == 0x03D ? object : 0;
+}
+
+/* The way around the 64 MB limit of the first D3Ds. HANDLE_SPARE is an object over
+ * the same memory as the ones the title draws through, and bound to nothing: for
+ * our frame its limit is raised and our commands bind it, then they bind the
+ * title's own again. Those are never changed. Only with all four exactly alike. */
+static u32 spare_object(u32 limit)
+{
+    static const u8 bound_ones[] = { HANDLE_ALL, HANDLE_COLOR, HANDLE_ZETA };
+    u32 spare = memory_object(HANDLE_SPARE);
+    if (!spare || (REG(spare + 4) != limit && !stay_wide)) return 0;
+    for (u32 i = 0; i < sizeof bound_ones; i++) {
+        u32 object = memory_object(bound_ones[i]);
+        if (!object || object == spare) return 0;
+        for (u32 at = 0; at < 16; at += 4)
+            if (REG(object + at) != (at == 4 ? limit : REG(spare + at))) return 0;
+    }
+    return spare;
+}
+
+static u32 narrow;  // the title's limit, when frames have to raise it; 0: they do not
+static u32 widened;
+
+static bool can_widen(void) { return !narrow || spare_object(narrow); }
+
+static bool widen(void)
+{
+    if (!narrow || !(widened = spare_object(narrow))) return false;
+    REG(widened + 4) = WIDE_LIMIT;
+    (void)REG(widened + 4);
+    return true;
+}
+
+static void widen_end(void)
+{
+    REG(widened + 4) = narrow;
+    (void)REG(widened + 4);
+}
+
+static bool high_memory_there(void)
+{
+    MM_STATISTICS memory_now = { .Length = sizeof memory_now };
+    return NT_SUCCESS(MmQueryStatistics(&memory_now)) && memory_now.TotalPhysicalPages > 0x4000;
+}
+
+static bool reaches_high_memory(void)
+{
+    static u32 reach;
+    if (!reach) {
+        u32 table = REG(PFIFO_RAMHT), bytes = 0x1000u << (table >> 16 & 3), found = 0;
+        u32 entries = RAMIN + ((table >> 4 & 0x1F) << 12);
+        reach = ~0u;
+        for (u32 at = 0; at < bytes; at += 8) {
+            u32 context = REG(entries + at + 4);
+            if (!(context & 0x80000000u)) continue;
+            u32 object = RAMIN + ((context & 0xFFFF) << 4), class = REG(object) & 0xFFF, limit = REG(object + 4);
+            if ((class != 0x002 && class != 0x003 && class != 0x03D) || limit < 0x3000000) continue;  // small ones: notifiers
+            found++;
+            if (limit < reach) reach = limit;
+        }
+        if (!found) reach = 1;
+        note("the title's GPU objects reach %x (%u of them)", reach, found);
+        if (reach < 0x7FF0000 && high_memory_there()) {
+            if (spare_object(reach)) narrow = reach;
+            note(narrow ? "frames raise the spare one (%x) to reach above 64 MB" : "no spare one like the others: nothing above 64 MB",
+                 narrow ? spare_object(narrow) - RAMIN : 0);
+        }
+    }
+    return reach >= 0x7FF0000 || narrow;
+}
+
 // --- vertex arrays ---------------------------------------------------------------
 // Slot 0 is the position, 3 the diffuse colour (D3D's and xemu's numbering).
 // Every other slot is switched off while we draw (the title's may point
@@ -916,7 +1052,13 @@ static u32 vertex_stride, vertex_address, color_stride, color_address;
 
 static void *AllocMemory(unsigned long bytes, unsigned long *address)
 {
-    void *memory = MmAllocateContiguousMemoryEx(bytes, 0, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    void *memory = reaches_high_memory() ? high_memory(bytes, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    if (!memory) memory = MmAllocateContiguousMemoryEx(bytes, 0, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    static bool told;
+    if (memory && !told) {
+        told = true;
+        note("first memory block at %x", (u32)MmGetPhysicalAddress(memory));  // above 0x4000000: high_memory
+    }
     if (memory && address) *address = (u32)MmGetPhysicalAddress(memory);
     return memory;
 }
@@ -990,7 +1132,8 @@ static bool TexImage2D(GPU_TEXTURE *texture, unsigned long format, unsigned long
         pitch = 0, rows = 1;  // one block of data, as stored
     }
     bytes = pitch ? pitch * rows : row;
-    void *memory = MmAllocateContiguousMemoryEx(bytes, 0x400000, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    void *memory = reaches_high_memory() ? high_memory(bytes, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    if (!memory) memory = MmAllocateContiguousMemoryEx(bytes, 0x400000, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!memory) memory = MmAllocateContiguousMemoryEx(bytes, 0, 0x7FFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!memory) return false;
     if (pixels) {

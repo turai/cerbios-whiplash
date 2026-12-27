@@ -92,6 +92,29 @@ the address first.
 An earlier version hooked the disk driver init (3.0.0 `0x80059746`); files are
 not reachable there yet, and on quick reboots the file access hung the console.
 
+### Contiguous memory above 64 MB
+
+The kernel hands out contiguous memory, the kind the GPU needs, only below
+64 MB, on a 128 MB console too (`mov ecx, 0x3FDF` in
+`MmAllocateContiguousMemoryEx`). On a console with more than 64 MB the loader
+adds a way to ask for the rest: a request whose lowest address is 64 MB or more,
+which could never succeed before, gets memory from there.
+`high_memory()` in `plugins/highmem.h` makes one, and returns NULL on 64 MB or
+with an older loader.
+
+- Every other request is treated as before. Raising the limit for all of them
+  would break Halo: its D3D (1.0.3925) lets the GPU reach 64 MB only, but it asks
+  for memory anywhere.
+- The code goes into 16 unused bytes after the kernel's `.text` (`text_gap`),
+  called from `contiguous_limit`. Both survive a quick reboot, and nothing in
+  them points into the loader.
+- The `mov` stays as it is: `needforenhance2` and Halo 2's 720p patch look for it.
+
+`gpu.dll` takes its memory there, so the overlay's 3D menu fits in games that
+fill the first 64 MB. In a title whose graphics objects end at 64 MB (Halo) it
+raises the limit of one that D3D makes and never uses (handle 0xB), draws
+through that, and puts it back after each frame.
+
 ### The retail dashboard's code-segment limit
 
 The MS dashboard (xboxdash.xbe 0x72902) looks at the kernel's last PE section
@@ -109,7 +132,8 @@ and CS stays flat. Nothing else looks the section up by name.
 `module/test/run.sh` runs the real loader (`loader.c`) under `qemu-i386`
 against a fake kernel export table at 0x80010000 and a host directory as E:.
 It covers load order, relocation, import resolution, a broken DLL, tray
-skip, the `.loading` flag and a missing plugin directory.
+skip, the `.loading` flag, the contiguous memory limit and a missing plugin
+directory.
 
 ## Plugins in this repo
 

@@ -62,6 +62,7 @@ KERNEL_FUNCTION(166, void *,   MmAllocateContiguousMemoryEx, (u32 size, u32 lowe
 KERNEL_FUNCTION(171, void,     MmFreeContiguousMemory, (void *memory))
 KERNEL_FUNCTION(167, void *,   MmAllocateSystemMemory, (u32 size, u32 protect))
 KERNEL_FUNCTION(172, u32,      MmFreeSystemMemory, (void *memory, u32 size))
+KERNEL_FUNCTION(181, NTSTATUS, MmQueryStatistics, (u32 *statistics))
 KERNEL_FUNCTION(187, NTSTATUS, NtClose, (HANDLE handle))
 KERNEL_FUNCTION(198, NTSTATUS, NtFlushBuffersFile, (HANDLE handle, IO_STATUS_BLOCK *io))
 KERNEL_FUNCTION(190, NTSTATUS, NtCreateFile, (HANDLE *handle, u32 access, OBJECT_ATTRIBUTES *attributes, IO_STATUS_BLOCK *io,

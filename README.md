@@ -129,6 +129,10 @@ example one in its intro and another while you play.
 | Less | Still pictures of the 3D menu. You can see it being painted |
 | Almost none | "Not enough memory". B goes back to the game |
 
+On a 128 MB console the menu can use the upper 64 MB, so it is 3D even in games
+that fill the lower half, such as Halo in 720p. This needs the current BIOS image
+as well as the current `gpu.dll` and `overlay.dll`.
+
 The still pictures are made on the dashboard the first time, in about a minute.
 Until then the menu is plainer when memory is short.
 
@@ -331,12 +335,12 @@ network speed each way, measured in 1 s windows. They are:
 
 - `PERF_OSD = True`: shows the box.
 - `PERF_CORNER = TopLeft`, `TopRight`, `BottomLeft` or `BottomRight`.
+- `PERF_OVERSCAN = 0` to `10` (percent): moves the box in from the edges, for a
+  screen that cuts them off. 0 is right in the corner.
 
 **The box needs** `EnableScreenshots` or `InAppLCDEnable` on in Cerbios (it is
 drawn at Cerbios' frame hook), and the stock dashboard's font on C:. It does not
 need the overlay plugin. After the overlay closes, the box comes back about a second
-- `PERF_OVERSCAN = 0` to `10` (percent): moves the box in from the edges, for a
-  screen that cuts them off. 0 is right in the corner.
 later, once it has measured a full second of the game itself.
 
 **The Net line** means that `netcore` runs the network, not that there is
