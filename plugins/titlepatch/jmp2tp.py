@@ -165,14 +165,15 @@ def main():
         flags, va, vsize, raw, raw_size, name = struct.unpack_from("<IIIIII", x, section_headers - base + i * 56)
         sections.append((raw, raw + raw_size, flags))
 
-    # The JMP names the XBE it was made for: version=TITLEID (...) {CRC32}
+    # The JMP names the XBE it was made for: version=TITLEID (...) {CRC32} ...,
+    # one CRC for each version of the game it fits
     version = fields.get("version", "")
     m = re.match(r"([0-9a-f]{8})", version, re.I)
     if m and int(m[1], 16) != title:
         fail(f"patch is for title {m[1]}, the game is {title:08X}")
-    m = re.search(r"\{([0-9a-f]{8})\}", version, re.I)
-    if m and int(m[1], 16) != zlib.crc32(x):
-        fail(f"patch is for XBE CRC {m[1].upper()}, the game's is {zlib.crc32(x):08X} (another version)")
+    crcs = [c.upper() for c in re.findall(r"\{([0-9a-f]{8})\}", version, re.I)]
+    if crcs and f"{zlib.crc32(x):08X}" not in crcs:
+        fail(f"patch is for XBE CRC {' or '.join(crcs)}, the game's is {zlib.crc32(x):08X} (another version)")
 
     on = lambda n, c: (n in a.on) or (n not in a.off and "[-]" not in c and "(OFF)" not in c.upper())
     if a.list:
