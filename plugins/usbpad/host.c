@@ -943,7 +943,6 @@ static void attach(u8 root_port, int hub, u8 hub_port, bool low_speed)
     d->player = player;
     u32 saved = mmio_interrupts_off();
     pad_start(d->kind, &d->state, &pads[player]);
-    d->state.hunter = d->vendor == 0xFFFF && d->product == 0xFFFF;
     d->state.sound = d->mic.endpoint || d->speaker.endpoint;
     // (the others have sound only while a headset is in: pads.c)
     if (d->kind == PAD_DS5 && d->state.sound) pads[player].audio = PADAUDIO_USB;

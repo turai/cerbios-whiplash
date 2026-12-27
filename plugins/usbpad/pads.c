@@ -639,16 +639,6 @@ static u32 gip_pending(PadState *state, Pad *pad, u8 *out)
     return state->gip_heard ? gip_headset_pending(state, pad, out) : 0;
 }
 
-/* The OG Hunter's dongle with no controller connected reports, every few
- * seconds for a moment, the left stick at 9D00 6200 (up-left) and nothing
- * pressed: a phantom "left" in menus (2026-12-23, always this value). */
-static bool hunter_phantom(const u8 *r)
-{
-    for (int i = 2; i < 12; i++)
-        if (r[i]) return false;
-    return r[12] == 0x00 && r[13] == 0x9D && r[14] == 0x00 && r[15] == 0x62;
-}
-
 void pad_input(int kind, PadState *state, const u8 *data, u32 length, Pad *pad)
 {
     switch (kind) {
@@ -656,8 +646,6 @@ void pad_input(int kind, PadState *state, const u8 *data, u32 length, Pad *pad)
         if (length < 20 || data[1] < 20) return;
         u8 r[20];
         for (int i = 0; i < 20; i++) r[i] = data[i];
-        if (state->hunter && hunter_phantom(r))
-            for (int i = 12; i < 20; i++) r[i] = 0;
         set_report(pad, r);
         return;
     }

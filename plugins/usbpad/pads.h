@@ -16,7 +16,6 @@ enum {
 
 typedef struct PadState {
     bool led_sent;
-    bool hunter;         // XID: the OG Hunter's dongle (host.c)
     u8 setup;            // DualSense: 0 nothing sent, 1 its own lights released, 2 the player's shown; GIP: packets sent, up to GIP_SET_UP
     u8 player;
     int light_sent;      // DualSense: light_colour() as last sent
