@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! xvblade: read-only disk server that exports every ISO in a directory as its
-//! own AoE (ATA over Ethernet) device, with the AoE messages in UDP datagrams. CCI images (name.cci, or split as
+//! own AoE (ATA over Ethernet) device, with the AoE messages in UDP datagrams. Split images (name.1.iso,
+//! name.2.iso, ...) are one device. CCI images (name.cci, or split as
 //! name.1.cci, name.2.cci, ...) are exported too, decompressed as they are
 //! read, so the client sees the XISO they hold. The ISO file name is the device's AoE
 //! config string, so a client can list images with one broadcast config query.
@@ -22,6 +23,7 @@ mod cache;
 mod cci;
 #[allow(dead_code)] // the compressor is xvbx's
 mod lz4;
+mod parts;
 mod stats;
 mod sys;
 mod title;
@@ -105,7 +107,7 @@ const BUFFERS: u16 = 64;
 struct Target {
     id: u64, // cache key; kept while the same files are exported
     name: String,
-    files: Vec<(PathBuf, Version)>, // one, or a split CCI's parts in order
+    files: Vec<(PathBuf, Version)>, // one, or a split image's parts in order
     cci: bool,
     sectors: u64, // 512-byte; 0 while a CCI is incomplete
     source: Option<Arc<cache::Source>>,
@@ -148,7 +150,7 @@ fn start_title_readers(verbose: bool) -> Sender<TitleJob> {
     send
 }
 
-/// An image found in the directory: an ISO, a CCI, or a split CCI's parts.
+/// An image found in the directory: an ISO, a CCI, or a split one's parts.
 struct Found {
     name: String,
     files: Vec<(PathBuf, Version)>,
@@ -157,19 +159,36 @@ struct Found {
 
 /// Groups the directory's files into images. name.1.cci, name.2.cci, ... are
 /// one image, name.cci, if the numbers run from 1 without a gap (otherwise it
-/// is listed with no sectors until the missing part arrives).
+/// is listed with no sectors until the missing part arrives). name.1.iso,
+/// name.2.iso, ... are one image, name.iso; but a number may be a version
+/// ("Game v1.1.iso"), so files that do not make a split image stay themselves.
 fn group_images(files: Vec<(String, PathBuf, Version)>) -> Vec<Found> {
     let mut found = vec![];
     let mut split: HashMap<String, Vec<(u32, PathBuf, Version)>> = HashMap::new();
+    let mut split_iso: HashMap<String, Vec<(u32, Found)>> = HashMap::new();
     for (name, path, version) in files {
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".iso") {
-            found.push(Found { name, files: vec![(path, version)], cci: false });
+            let part = name[..name.len() - 4].rsplit_once('.').and_then(|(base, n)| Some((format!("{base}.iso"), n.parse::<u32>().ok()?)));
+            let file = Found { name, files: vec![(path, version)], cci: false };
+            match part {
+                Some((base, n)) => split_iso.entry(base).or_default().push((n, file)),
+                None => found.push(file),
+            }
         } else if let Some(stem) = lower.strip_suffix(".cci").map(|_| &name[..name.len() - 4]) {
             match stem.rsplit_once('.').and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?))) {
                 Some((base, n)) => split.entry(format!("{base}.cci")).or_default().push((n, path, version)),
                 None => found.push(Found { name, files: vec![(path, version)], cci: true }),
             }
+        }
+    }
+    for (name, mut parts) in split_iso {
+        parts.sort_by_key(|p| p.0);
+        let numbered = parts.len() > 1 && parts.iter().enumerate().all(|(k, p)| p.0 as usize == k + 1);
+        if !numbered || !parts::continues(parts[1..].iter().map(|p| p.1.files[0].0.as_path())) {
+            found.extend(parts.into_iter().map(|p| p.1));
+        } else if !found.iter().any(|f| f.name == name) {
+            found.push(Found { name, files: parts.into_iter().flat_map(|p| p.1.files).collect(), cci: false });
         }
     }
     for (name, mut parts) in split {
@@ -187,7 +206,7 @@ fn group_images(files: Vec<(String, PathBuf, Version)>) -> Vec<Found> {
 /// An image's size in 512-byte sectors; 0 for a CCI that is not whole yet.
 fn image_sectors(f: &Found) -> u64 {
     if !f.cci {
-        return f.files[0].1.len / 512;
+        return f.files.iter().map(|(_, v)| v.len).sum::<u64>() / 512;
     }
     let numbered_from_1 = f.files.len() == 1 && f.name.eq_ignore_ascii_case(&f.files[0].0.file_name().unwrap_or_default().to_string_lossy())
         || f.files.iter().enumerate().all(|(k, (p, _))| {
@@ -213,7 +232,7 @@ fn open_source(t: &Target) -> Option<cache::Source> {
 }
 
 fn open_files(name: &str, paths: &[PathBuf], cci: bool) -> Option<cache::Source> {
-    let opened = if cci { cci::Cci::open(paths).map(cache::Source::Cci) } else { File::open(&paths[0]).map(cache::Source::File) };
+    let opened = if cci { cci::Cci::open(paths).map(cache::Source::Cci) } else { parts::Parts::open(paths).map(cache::Source::Iso) };
     opened.map_err(|e| eprintln!("xvblade: {name}: {e}")).ok()
 }
 
@@ -833,6 +852,33 @@ mod tests {
             assert_eq!(answer.iter().filter(|&&b| b == 0).count(), 3);
         }
         assert!(listed("beyond", b"\x0000280020").is_empty());
+    }
+
+    /// Images (name, sectors) found among files of these names and contents.
+    fn grouped(test: &str, files: &[(&str, &[u8])]) -> Vec<(String, u64)> {
+        let dir = std::env::temp_dir().join(format!("xvblade-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = vec![];
+        for (name, data) in files {
+            std::fs::write(dir.join(name), data).unwrap();
+            list.push((name.to_string(), dir.join(name), version_of(&dir.join(name)).unwrap()));
+        }
+        let found = group_images(list).iter().map(|f| (f.name.clone(), image_sectors(f))).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        found
+    }
+
+    #[test]
+    fn a_split_iso_is_one_image() {
+        let mut image = vec![0u8; 0x10800];
+        image[0x10000..0x10014].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        let rest = [0u8; 2048];
+        let whole = (image.len() / 512) as u64;
+        assert_eq!(grouped("split", &[("G.2.iso", &rest), ("G.1.iso", &image)]), [("G.iso".to_string(), whole + 4)]);
+        // versions, not parts
+        let two = [("G v1.1.iso".to_string(), whole), ("G v1.2.iso".to_string(), whole)];
+        assert_eq!(grouped("versions", &[("G v1.1.iso", &image), ("G v1.2.iso", &image)]), two);
+        assert_eq!(grouped("version", &[("G v1.2.iso", &image)]), [("G v1.2.iso".to_string(), whole)]);
     }
 
     #[test]

@@ -90,8 +90,10 @@ box on the same network as the Xbox.
 - Let UDP port 28842 in through the firewall.
 - Packaged for Debian, Arch and NixOS.
 - It comes with `xvbx`, a **FAST** XISO/CCI packer: it turns a Redump image into a
-  much smaller XISO or CCI, and extracts and builds images. Need for Speed
-  Underground 2 (7.8 GB) takes under 2 seconds on a fast PC
+  much smaller XISO or CCI, splits it for the Xbox's own disk with a
+  `default.xbe` that starts it, and extracts and builds images. Need for Speed
+  Underground 2 (7.8 GB) becomes a CCI in 1 second on a fast PC (24 threads,
+  files in memory), about 30 times faster than with Repackinator
   ([details](apps/xvblade/README.md#making-extracting-and-rebuilding-images)).
 - **TODO:** Windows and macOS. They build, but are not tested with a console
   yet.

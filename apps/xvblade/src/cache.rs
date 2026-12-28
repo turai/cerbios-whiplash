@@ -12,14 +12,11 @@
 //! would hand them to kernel worker threads too), so the readers are threads.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io;
 use std::net::SocketAddrV4;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use crate::sys::FileAt;
 
 pub const CHUNK: u64 = 256 * 1024;
 const KEEP: usize = 64; // chunks kept in memory, all images together (16 MiB)
@@ -36,9 +33,9 @@ const AHEAD_READERS: usize = 2;
 
 type Key = (u64, u64); // (image id, chunk index)
 
-/// Where an image's bytes come from: a plain file, or a CCI decoded on the fly.
+/// Where an image's bytes come from: an XISO's file or files, or a CCI decoded on the fly.
 pub enum Source {
-    File(File),
+    Iso(crate::parts::Parts),
     Cci(crate::cci::Cci),
 }
 
@@ -51,7 +48,7 @@ impl crate::title::ReadAt for Source {
 impl Source {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         match self {
-            Source::File(f) => f.read_exact_at(buf, offset),
+            Source::Iso(p) => p.read_at(buf, offset),
             Source::Cci(c) => c.read_at(buf, offset),
         }
     }

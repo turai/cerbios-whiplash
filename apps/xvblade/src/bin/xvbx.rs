@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! xvbx: extracts and rebuilds Xbox disc images, on all cores.
-//!   xvbx x [-j n] <image> [dir]          extract the files
-//!   xvbx c [-j n] [-s] <dir> [out]       build an image from a directory
-//!   xvbx r [-j n] [-s] [-a] <image> [out] rebuild: repack the files tightly
-//!                                        (-a: keep every sector, layout as is)
+//!   xvbx x <image> [dir]           extract the files
+//!   xvbx c [-s] <dir> [out]        build an image from a directory
+//!   xvbx r [options] <image> [out] rebuild: repack the files tightly, or with
+//!                                  -a, -z or -t keep the layout
+//!   xvbx b [options] <dir> <dir>   rebuild every image in a directory
+//!   xvbx d <a> <b>                 compare the files of two images
+//!   xvbx i [-l] <image>            title and sizes (-l: every file)
+//!   xvbx h <image>                 SHA-256
 //!
 //! <image> is an XISO, a redump image (game partition) or a CCI; name.1.iso or
 //! name.1.cci opens a split set. [out] ending in .cci is written as CCI (LZ4,
@@ -18,10 +22,16 @@ mod lz4;
 mod cci;
 #[path = "../cciw.rs"]
 mod cciw;
+#[path = "../mounter.rs"]
+mod mounter;
+#[path = "../parts.rs"]
+mod parts;
+#[path = "../sha256.rs"]
+mod sha256;
 #[path = "../sys.rs"]
 mod sys;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -30,6 +40,7 @@ use std::process::exit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use parts::{Parts, PART_SIZE};
 use sys::FileAt;
 
 const SECTOR: u64 = 2048;
@@ -38,9 +49,6 @@ const VOLUME_SECTOR: u64 = 32;
 const MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 const PIECE: u64 = 8 << 20; // work item
 const BUF: usize = 4 << 20;
-// A split XISO's part: 4080 MiB. Below FATX's 4 GiB also when rounded up to
-// clusters, and whole pieces, so copies stay aligned for block cloning.
-const ISO_PART: u64 = 0xFF00_0000;
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("xvbx: {msg}");
@@ -105,7 +113,11 @@ fn image_files(path: &Path, ext: &str) -> Vec<PathBuf> {
         return vec![path.to_path_buf()];
     };
     let given = &name[name.len() - ext.len()..]; // as the user spelled it
-    (1..).map(|n| PathBuf::from(format!("{stem}.{n}.{given}"))).take_while(|p| p.exists()).collect()
+    let mut files: Vec<PathBuf> = (1..).map(|n| PathBuf::from(format!("{stem}.{n}.{given}"))).take_while(|p| p.exists()).collect();
+    if ext == "iso" && files.len() > 1 && !parts::continues(files[1..].iter().map(|p| p.as_path())) {
+        files.truncate(1); // "Game v1.1.iso", with a "Game v1.2.iso" next to it
+    }
+    files
 }
 
 fn is_cci(path: &Path) -> bool {
@@ -114,36 +126,6 @@ fn is_cci(path: &Path) -> bool {
 
 fn input_files(path: &Path) -> Vec<PathBuf> {
     image_files(path, if is_cci(path) { "cci" } else { "iso" })
-}
-
-/// The files of an XISO, one after the other: (file, size).
-struct Parts(Vec<(File, u64)>);
-
-impl Parts {
-    fn size(&self) -> u64 {
-        self.0.iter().map(|p| p.1).sum()
-    }
-
-    /// Calls f(file, offset in it, length, bytes before it) for each part of a range.
-    fn each(&self, mut off: u64, len: u64, f: &mut dyn FnMut(&File, u64, u64, u64) -> io::Result<()>) -> io::Result<()> {
-        let mut at = 0;
-        for (file, size) in &self.0 {
-            if at == len {
-                break;
-            }
-            if off >= *size {
-                off -= size;
-                continue;
-            }
-            let n = (len - at).min(size - off);
-            f(file, off, n, at)?;
-            (at, off) = (at + n, 0);
-        }
-        if at < len {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
-    }
 }
 
 enum Image {
@@ -161,14 +143,7 @@ impl Image {
         let mut img = if is_cci(path) {
             Image::Cci { cci: cci::Cci::open(&paths).map_err(err)?, base: 0 }
         } else {
-            let mut parts = Vec::new();
-            for p in &paths {
-                let err = |e: io::Error| format!("{}: {e}", p.display());
-                let file = File::open(p).map_err(err)?;
-                let size = file.metadata().map_err(err)?.len();
-                parts.push((file, size));
-            }
-            Image::Iso { parts: Parts(parts), base: 0 }
+            Image::Iso { parts: Parts::open(&paths).map_err(err)?, base: 0 }
         };
         for base in [0, REDUMP_GAME_PARTITION] {
             let mut m = [0u8; 20];
@@ -185,10 +160,14 @@ impl Image {
     /// Reads game-partition bytes.
     fn read(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         match self {
-            Image::Iso { parts, base } => parts.each(base + off, buf.len() as u64, &mut |file, o, n, at| {
-                file.read_exact_at(&mut buf[at as usize..(at + n) as usize], o)
-            }),
+            Image::Iso { parts, base } => parts.read_at(buf, base + off),
             Image::Cci { cci, base } => cci.read_at(buf, base + off),
+        }
+    }
+
+    fn base(&self) -> u64 {
+        match self {
+            Image::Iso { base, .. } | Image::Cci { base, .. } => *base,
         }
     }
 
@@ -204,6 +183,13 @@ impl Image {
 enum Src {
     Image(u64), // byte offset in the game partition
     Path(PathBuf),
+}
+
+fn read_src(img: Option<&Image>, src: &Src, buf: &mut [u8], off: u64) -> io::Result<()> {
+    match src {
+        Src::Image(at) => img.unwrap().read(buf, at + off),
+        Src::Path(p) => File::open(p)?.read_exact_at(buf, off),
+    }
 }
 
 enum Kind {
@@ -223,11 +209,12 @@ fn le32(d: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
 }
 
-fn read_dir(img: &Image, sector: u32, size: u32, depth: u32, seen: &mut HashSet<u32>) -> Result<Vec<Node>, String> {
+fn read_dir(img: &Image, sector: u32, size: u32, depth: u32, seen: &mut HashSet<u32>, used: &mut Vec<(u64, u64)>) -> Result<Vec<Node>, String> {
     let mut out = Vec::new();
     if size == 0 || depth > 64 || !seen.insert(sector) {
         return Ok(out);
     }
+    used.push((sector as u64 * SECTOR, size as u64));
     let mut data = vec![0u8; size as usize];
     img.read(&mut data, sector as u64 * SECTOR).map_err(|e| format!("directory at sector {sector}: {e}"))?;
     let mut stack = vec![0usize];
@@ -255,11 +242,12 @@ fn read_dir(img: &Image, sector: u32, size: u32, depth: u32, seen: &mut HashSet<
             return Err(format!("bad file name {:?}", String::from_utf8_lossy(&name)));
         }
         let kind = if attrib & 0x10 != 0 {
-            Kind::Dir(read_dir(img, start, bytes, depth + 1, seen)?)
+            Kind::Dir(read_dir(img, start, bytes, depth + 1, seen, used)?)
         } else {
             if bytes > 0 && start as u64 * SECTOR + bytes as u64 > img.size() {
                 return Err(format!("{} runs past the end of the image (truncated?)", String::from_utf8_lossy(&name)));
             }
+            used.push((start as u64 * SECTOR, bytes as u64));
             Kind::File { size: bytes as u64, src: Src::Image(start as u64 * SECTOR) }
         };
         out.push(Node { name, kind });
@@ -267,10 +255,14 @@ fn read_dir(img: &Image, sector: u32, size: u32, depth: u32, seen: &mut HashSet<
     Ok(out)
 }
 
-fn read_image(img: &Image) -> Result<Vec<Node>, String> {
+/// The files, and the byte ranges they, the directories and the volume
+/// descriptor take up.
+fn read_image(img: &Image) -> Result<(Vec<Node>, Vec<(u64, u64)>), String> {
     let mut vd = [0u8; 28];
     img.read(&mut vd, VOLUME_SECTOR * SECTOR).map_err(|e| e.to_string())?;
-    read_dir(img, le32(&vd, 20), le32(&vd, 24), 0, &mut HashSet::new())
+    let mut used = vec![(VOLUME_SECTOR * SECTOR, 2 * SECTOR)];
+    let tree = read_dir(img, le32(&vd, 20), le32(&vd, 24), 0, &mut HashSet::new(), &mut used)?;
+    Ok((tree, used))
 }
 
 /// A file's name as an image holds it.
@@ -350,56 +342,28 @@ fn pieces(src: &Src, size: u64, dst: usize, dst_base: u64, jobs: &mut Vec<Job>) 
     }
 }
 
-/// Runs the jobs on `threads` threads with a progress line.
-fn run_jobs(jobs: &[Job], img: Option<&Image>, dst: &(dyn Fn(usize) -> io::Result<File> + Sync), threads: usize) -> Result<(), String> {
-    let total: u64 = jobs.iter().map(|j| j.len).sum();
+type Worker<'a> = Box<dyn FnMut(usize) -> io::Result<()> + 'a>;
+
+/// Runs jobs of these sizes on `threads` threads with a progress line. Each
+/// thread makes itself a worker, which keeps files open from job to job.
+fn run_all<'a>(sizes: &[u64], threads: usize, worker: &(dyn Fn() -> Worker<'a> + Sync)) -> Result<(), String> {
+    let total: u64 = sizes.iter().sum();
     let (next, done, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0));
     let failed = std::sync::Mutex::new(None::<String>);
     let t0 = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                let mut open_dst: Option<(usize, File)> = None;
-                let mut open_src: Option<(PathBuf, File)> = None;
+                let mut work = worker();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= jobs.len() || failed.lock().unwrap().is_some() {
+                    if i >= sizes.len() || failed.lock().unwrap().is_some() {
                         break;
                     }
-                    let j = &jobs[i];
-                    let r = (|| -> io::Result<()> {
-                        if open_dst.as_ref().map(|d| d.0) != Some(j.dst) {
-                            open_dst = Some((j.dst, dst(j.dst)?));
-                        }
-                        let out = &open_dst.as_ref().unwrap().1;
-                        match (&j.src, img) {
-                            (Src::Path(p), _) => {
-                                if open_src.as_ref().map(|s| &s.0) != Some(p) {
-                                    open_src = Some((p.clone(), File::open(p)?));
-                                }
-                                copy_range(&open_src.as_ref().unwrap().1, j.src_off, out, j.dst_off, j.len)
-                            }
-                            (Src::Image(_), Some(Image::Iso { parts, base })) => parts.each(base + j.src_off, j.len, &mut |file, o, n, at| {
-                                copy_range(file, o, out, j.dst_off + at, n)
-                            }),
-                            (Src::Image(_), Some(im)) => SCRATCH.with(|b| {
-                                let buf = &mut b.borrow_mut()[..];
-                                let mut at = 0;
-                                while at < j.len {
-                                    let n = (j.len - at).min(buf.len() as u64) as usize;
-                                    im.read(&mut buf[..n], j.src_off + at)?;
-                                    out.write_all_at(&buf[..n], j.dst_off + at)?;
-                                    at += n as u64;
-                                }
-                                Ok(())
-                            }),
-                            (Src::Image(_), None) => unreachable!(),
-                        }
-                    })();
-                    if let Err(e) = r {
+                    if let Err(e) = work(i) {
                         failed.lock().unwrap().get_or_insert(e.to_string());
                     }
-                    bytes.fetch_add(j.len, Ordering::Relaxed);
+                    bytes.fetch_add(sizes[i], Ordering::Relaxed);
                 }
                 done.fetch_add(1, Ordering::Relaxed);
             });
@@ -411,14 +375,7 @@ fn run_jobs(jobs: &[Job], img: Option<&Image>, dst: &(dyn Fn(usize) -> io::Resul
                 continue;
             }
             shown = Instant::now();
-            let b = bytes.load(Ordering::Relaxed);
-            eprint!(
-                "\r{:3}%  {} / {} MiB  {:.0} MiB/s ",
-                b * 100 / total.max(1),
-                b >> 20,
-                total >> 20,
-                (b >> 20) as f64 / t0.elapsed().as_secs_f64().max(0.001)
-            );
+            progress(bytes.load(Ordering::Relaxed), total, t0);
         }
     });
     eprintln!();
@@ -426,6 +383,50 @@ fn run_jobs(jobs: &[Job], img: Option<&Image>, dst: &(dyn Fn(usize) -> io::Resul
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+fn progress(done: u64, total: u64, t0: Instant) {
+    let speed = (done >> 20) as f64 / t0.elapsed().as_secs_f64().max(0.001);
+    eprint!("\r{:3}%  {} / {} MiB  {speed:.0} MiB/s ", done * 100 / total.max(1), done >> 20, total >> 20);
+}
+
+/// Copies the jobs' bytes to their destinations.
+fn run_jobs(jobs: &[Job], img: Option<&Image>, dst: &(dyn Fn(usize) -> io::Result<File> + Sync), threads: usize) -> Result<(), String> {
+    let sizes: Vec<u64> = jobs.iter().map(|j| j.len).collect();
+    run_all(&sizes, threads, &|| {
+        let mut open_dst: Option<(usize, File)> = None;
+        let mut open_src: Option<(PathBuf, File)> = None;
+        Box::new(move |i| {
+            let j = &jobs[i];
+            if open_dst.as_ref().map(|d| d.0) != Some(j.dst) {
+                open_dst = Some((j.dst, dst(j.dst)?));
+            }
+            let out = &open_dst.as_ref().unwrap().1;
+            match (&j.src, img) {
+                (Src::Path(p), _) => {
+                    if open_src.as_ref().map(|s| &s.0) != Some(p) {
+                        open_src = Some((p.clone(), File::open(p)?));
+                    }
+                    copy_range(&open_src.as_ref().unwrap().1, j.src_off, out, j.dst_off, j.len)
+                }
+                (Src::Image(_), Some(Image::Iso { parts, base })) => {
+                    parts.each(base + j.src_off, j.len, &mut |file, o, n, at| copy_range(file, o, out, j.dst_off + at, n))
+                }
+                (Src::Image(_), Some(im)) => SCRATCH.with(|b| {
+                    let buf = &mut b.borrow_mut()[..];
+                    let mut at = 0;
+                    while at < j.len {
+                        let n = (j.len - at).min(buf.len() as u64) as usize;
+                        im.read(&mut buf[..n], j.src_off + at)?;
+                        out.write_all_at(&buf[..n], j.dst_off + at)?;
+                        at += n as u64;
+                    }
+                    Ok(())
+                }),
+                (Src::Image(_), None) => unreachable!(),
+            }
+        })
+    })
 }
 
 // ---------------------------------------------------------------- extract
@@ -638,10 +639,7 @@ fn read_layout(l: &Layout, img: Option<&Image>, first: u64, buf: &mut [u8]) -> R
         if sector * SECTOR >= hi {
             break;
         }
-        copy(sector * SECTOR, *size, &mut |b, o| match src {
-            Src::Image(base) => img.unwrap().read(b, base + o),
-            Src::Path(p) => File::open(p)?.read_exact_at(b, o),
-        })?;
+        copy(sector * SECTOR, *size, &mut |b, o| read_src(img, src, b, o))?;
     }
     Ok(())
 }
@@ -650,13 +648,15 @@ fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize
     eprintln!("{} files, {} MiB", l.files.len(), l.sectors * SECTOR >> 20);
     if is_cci(out) {
         let read = |first: u64, buf: &mut [u8]| read_layout(&l, img, first, buf);
-        for name in cciw::write(&read, None, l.sectors, out, split, threads)? {
+        let names = cciw::write(&read, l.sectors, out, split, threads)?;
+        note_parts(&names);
+        for name in names {
             println!("{}  {} MiB", name.display(), fs::metadata(&name).map_or(0, |m| m.len()) >> 20);
         }
         return Ok(());
     }
     let total = l.sectors * SECTOR;
-    let part_size = if split { ISO_PART } else { total };
+    let part_size = if split { PART_SIZE } else { total };
     let sizes: Vec<u64> = (0..total.div_ceil(part_size)).map(|k| part_size.min(total - k * part_size)).collect();
     let names: Vec<PathBuf> = match sizes.len() {
         1 => vec![out.to_path_buf()],
@@ -695,6 +695,7 @@ fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize
         }
     }
     r?;
+    note_parts(&names);
     for (name, size) in names.iter().zip(&sizes) {
         println!("{}  {} MiB", name.display(), size >> 20);
     }
@@ -724,18 +725,512 @@ fn part_name(out: &Path, n: usize) -> PathBuf {
     }
 }
 
+fn note_parts(names: &[PathBuf]) {
+    if names.len() > 2 {
+        eprintln!("note: {} parts, but Cerbios mounts no more than two", names.len());
+    }
+}
+
+// ---------------------------------------------------------------- mounter
+
+/// The files of the mounter for a game: default.xbe, and TitleImage.xbx if
+/// the game has a title image.
+struct Mounter {
+    dir: PathBuf,
+    xbe: Vec<u8>,
+    image: Option<Vec<u8>>,
+}
+
+impl Mounter {
+    /// From the game's files, for the folder `out` goes to. Refused if another
+    /// default.xbe is there (a game's own, say).
+    fn new(img: Option<&Image>, tree: &[Node], out: &Path) -> Result<Mounter, String> {
+        let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+        if dir.file_name().is_some_and(|n| fatx_cut(&n.to_string_lossy(), FATX_NAME) != n.to_string_lossy()) {
+            eprintln!("note: FATX cannot hold the folder name {}: use a shorter one on the Xbox", dir.display());
+        }
+        let path = dir.join("default.xbe");
+        if path.exists() && !fs::read(&path).is_ok_and(|x| mounter::is_mounter(&x)) {
+            return Err(format!("{} exists and is not a mounter: choose another folder", path.display()));
+        }
+        let xbe = tree.iter().find(|n| n.name.eq_ignore_ascii_case(b"default.xbe"));
+        let game = xbe.and_then(|n| match &n.kind {
+            Kind::File { size, src } => mounter::game(&|off, len| {
+                let mut buf = vec![0u8; len];
+                (off + len as u64 <= *size && read_src(img, src, &mut buf, off).is_ok()).then_some(buf)
+            }),
+            _ => None,
+        });
+        let game = game.ok_or("no mounter: the image has no good default.xbe")?;
+        if game.title_image.is_none() {
+            eprintln!("note: the game has no title image, so its mounter has none");
+        }
+        Ok(Mounter { dir, xbe: mounter::make(&game), image: game.title_image })
+    }
+
+    fn write(&self) -> Result<(), String> {
+        for (name, data) in [("default.xbe", Some(&self.xbe)), ("TitleImage.xbx", self.image.as_ref())] {
+            if let Some(data) = data {
+                let path = self.dir.join(name);
+                fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+                println!("{}", path.display());
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- rebuild
+
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    Files,   // repack them tightly
+    All,     // every sector, where it was
+    Scrub,   // the same, but unused sectors zeroed
+    Trimmed, // and cut after the last used one
+}
+
+/// The image as it is, without the sectors no file or directory uses.
+fn scrubbed(img: &Image, mut used: Vec<(u64, u64)>, trim: bool) -> Layout {
+    used.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new(); // [start, end), whole sectors
+    for (at, len) in used {
+        let end = (at + len).next_multiple_of(SECTOR).min(img.size());
+        match runs.last_mut() {
+            Some(r) if at <= r.1 => r.1 = r.1.max(end),
+            _ if at < end => runs.push((at, end)),
+            _ => {}
+        }
+    }
+    let whole = img.size() / SECTOR;
+    let last = runs.last().map_or(0, |r| r.1.div_ceil(SECTOR));
+    let sectors = if trim { last.next_multiple_of(2).min(whole) } else { whole };
+    Layout { tables: Vec::new(), files: runs.iter().map(|&(s, e)| (s / SECTOR, e - s, Src::Image(s))).collect(), sectors }
+}
+
+/// What to make: split or not, and with a mounter or not.
+#[derive(Clone, Copy)]
+struct Make {
+    split: bool,
+    mounter: bool,
+    threads: usize,
+}
+
+fn rebuild(img: &Image, out: &Path, keep: Keep, make: Make) -> Result<(), String> {
+    let (tree, used) = read_image(img)?;
+    let mounter = if make.mounter { Some(Mounter::new(Some(img), &tree, out)?) } else { None };
+    let l = match keep {
+        Keep::Files => layout(tree)?,
+        Keep::All => {
+            let sectors = img.size() / SECTOR;
+            Layout { tables: Vec::new(), files: vec![(0, sectors * SECTOR, Src::Image(0))], sectors }
+        }
+        _ => scrubbed(img, used, keep == Keep::Trimmed),
+    };
+    build(l, Some(img), out, make.split, make.threads)?;
+    mounter.map_or(Ok(()), |m| m.write())
+}
+
+fn create(dir: &Path, out: &Path, make: Make) -> Result<(), String> {
+    let tree = scan_dir(dir)?;
+    let mounter = if make.mounter { Some(Mounter::new(None, &tree, out)?) } else { None };
+    build(layout(tree)?, None, out, make.split, make.threads)?;
+    mounter.map_or(Ok(()), |m| m.write())
+}
+
+/// The output of c or r for the Xbox's disk (-s, -m): `given`, or named after
+/// the input, with a name FATX can hold.
+fn fatx_output(given: &Path) -> Result<PathBuf, String> {
+    let name = base_name(given).file_name().unwrap_or_default().to_string_lossy().to_string();
+    let short = match name.strip_suffix(".rebuilt") {
+        Some(n) => fatx_cut(n, FATX_STEM - ".rebuilt".len()) + ".rebuilt",
+        None => fatx_name(&name),
+    };
+    if short == name {
+        return Ok(given.to_path_buf());
+    }
+    if short.is_empty() || short == ".rebuilt" {
+        return Err(format!("nothing of the name {name} is left on FATX: give another"));
+    }
+    let out = given.with_file_name(format!("{short}.{}", if is_cci(given) { "cci" } else { "iso" }));
+    // Not over a file the user did not name: "(Disc 1)" and "(Disc 2)" may end up the same.
+    if out.exists() || part_name(&out, 1).exists() {
+        return Err(format!("the name is too long for FATX, and its short form {} exists: give another", out.display()));
+    }
+    eprintln!("name changed to \"{short}\": FATX holds at most {FATX_NAME} characters and refuses some");
+    Ok(out)
+}
+
+/// Neither the output nor a part of it may replace the input.
+fn check_output(input: &Path, out: &Path, split: bool) -> Result<(), String> {
+    let inputs: Vec<PathBuf> = input_files(input).iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+    let mut parts = (1..=9).filter(|_| split).map(|n| part_name(out, n)).chain([out.to_path_buf()]);
+    if parts.any(|p| fs::canonicalize(p).is_ok_and(|p| inputs.contains(&p))) {
+        return Err("output is the input".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- batch
+
+/// The images below a directory (a split one by its first part), except in `skip`.
+fn find_images(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let err = |e: io::Error| format!("{}: {e}", dir.display());
+    let (mut files, mut later) = (Vec::new(), HashSet::new());
+    for ent in fs::read_dir(dir).map_err(err)? {
+        let p = ent.map_err(err)?.path();
+        let ext = p.extension().map(|e| e.to_ascii_lowercase());
+        if p.is_dir() {
+            if fs::canonicalize(&p).ok().as_deref() != Some(skip) {
+                find_images(&p, skip, out)?;
+            }
+        } else if ext.is_some_and(|e| e == "iso" || e == "cci") {
+            later.extend(input_files(&p).into_iter().skip(1));
+            files.push(p);
+        }
+    }
+    files.retain(|p| !later.contains(p));
+    out.extend(files);
+    Ok(())
+}
+
+/// The folder a game goes to: by first letter (l) and region (r), in the order given.
+fn group_folder(by: &str, name: &str, img: &Image) -> Result<PathBuf, String> {
+    let mut dir = PathBuf::new();
+    for c in by.chars() {
+        dir.push(match c {
+            'l' => match name.chars().next() {
+                Some(c) if c.is_alphabetic() => c.to_uppercase().to_string(),
+                _ => "#".into(),
+            },
+            _ => certificate(img, &read_image(img)?.0).map_or("Unknown".into(), |c| region_name(c.region)),
+        });
+    }
+    Ok(dir)
+}
+
+struct Batch<'a> {
+    keep: Keep,
+    make: Make,
+    ext: &'a str,
+    group: &'a str,
+    folders: bool,
+}
+
+/// A name FATX can hold (42 characters, some not allowed), for image files up
+/// to ".1.iso" longer: without the last "(...)"s, then cut.
+fn fatx_name(name: &str) -> String {
+    fatx_cut(name, FATX_STEM)
+}
+
+const FATX_NAME: usize = 42;
+const FATX_STEM: usize = FATX_NAME - ".1.iso".len();
+
+fn fatx_cut(name: &str, longest: usize) -> String {
+    let mut n: String = name.chars().filter(|c| (' '..='~').contains(c) && !"\"*+,/:;<=>?\\|".contains(*c)).collect();
+    while n.len() > longest && n.ends_with(')') {
+        match n.rfind(" (") {
+            Some(at) => n.truncate(at),
+            None => break,
+        }
+    }
+    n.truncate(longest);
+    n.trim_end_matches([' ', '.']).to_string()
+}
+
+fn batch(input: &Path, output: &Path, b: &Batch) -> Result<(), String> {
+    fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    let skip = fs::canonicalize(output).map_err(|e| e.to_string())?;
+    if fs::canonicalize(input).ok().as_ref() == Some(&skip) {
+        return Err("the output directory is the input".into());
+    }
+    let mut images = Vec::new();
+    find_images(input, &skip, &mut images)?;
+    images.sort();
+    let (mut made, mut skipped, mut failed) = (0, 0, Vec::new());
+    let mut names = HashSet::new();
+    for (k, path) in images.iter().enumerate() {
+        eprintln!("[{}/{}] {}", k + 1, images.len(), path.display());
+        let r = (|| {
+            let img = Image::open(path)?;
+            let stem = base_name(path);
+            let mut name = stem.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if b.make.split {
+                let short = fatx_name(&name);
+                if short.is_empty() {
+                    return Err("nothing left of its name on FATX: rename it".into());
+                }
+                if short != name {
+                    eprintln!("named {short}, for FATX");
+                }
+                name = short;
+            }
+            let mut dir = if b.group.is_empty() {
+                output.join(path.parent().and_then(|p| p.strip_prefix(input).ok()).unwrap_or(Path::new("")))
+            } else {
+                output.join(group_folder(b.group, &name, &img)?)
+            };
+            if b.folders {
+                dir.push(&name);
+            }
+            let out = dir.join(format!("{name}.{}", b.ext));
+            if !names.insert(out.clone()) {
+                return Err(format!("another image went to {} already", out.display()));
+            }
+            if out.exists() || part_name(&out, 1).exists() {
+                eprintln!("{} exists, skipped", out.display());
+                return Ok(false);
+            }
+            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            rebuild(&img, &out, b.keep, b.make).map(|_| true)
+        })();
+        match r {
+            Ok(true) => made += 1,
+            Ok(false) => skipped += 1,
+            Err(e) => {
+                eprintln!("xvbx: {e}");
+                failed.push(path);
+            }
+        }
+    }
+    eprintln!("{made} made, {skipped} skipped, {} failed", failed.len());
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(failed.iter().fold("these failed:".to_string(), |s, p| format!("{s}\n  {}", p.display())))
+}
+
+// ---------------------------------------------------------------- info
+
+struct Certificate {
+    id: u32,
+    title: String,
+    region: u32,
+    version: u32,
+}
+
+/// What default.xbe says about the game (title.rs describes where).
+fn certificate(img: &Image, tree: &[Node]) -> Option<Certificate> {
+    let xbe = tree.iter().find(|n| n.name.eq_ignore_ascii_case(b"default.xbe"))?;
+    let Kind::File { size, src: Src::Image(at) } = &xbe.kind else { return None };
+    let read = |off: u64, len: usize| {
+        let mut buf = vec![0u8; len];
+        (off + len as u64 <= *size && img.read(&mut buf, at + off).is_ok()).then_some(buf)
+    };
+    let header = read(0, 0x11C)?;
+    if &header[..4] != b"XBEH" {
+        return None;
+    }
+    let cert = read(le32(&header, 0x118).checked_sub(le32(&header, 0x104))? as u64, 0xB0)?;
+    let title: Vec<u16> = (0..40).map(|k| le16(&cert, 0xC + k * 2) as u16).take_while(|&c| c != 0).collect();
+    Some(Certificate {
+        id: le32(&cert, 8),
+        title: String::from_utf16_lossy(&title).trim().to_string(),
+        region: le32(&cert, 0xA0),
+        version: le32(&cert, 0xAC),
+    })
+}
+
+fn region_name(region: u32) -> String {
+    let names: Vec<&str> = [(1, "USA"), (4, "PAL"), (2, "JPN")].iter().filter(|r| region & r.0 != 0).map(|r| r.1).collect();
+    match names.len() {
+        0 => "Unknown".into(),
+        3 => "GLO".into(),
+        _ => names.join("-"),
+    }
+}
+
+/// Every file with its path and place in the tree.
+fn all_files(tree: &[Node], dir: &str, out: &mut Vec<(String, u64, Src)>) {
+    for n in tree {
+        let path = format!("{dir}{}", String::from_utf8_lossy(&n.name));
+        match &n.kind {
+            Kind::Dir(c) => all_files(c, &format!("{path}/"), out),
+            Kind::File { size, src } => out.push((path, *size, src.clone())),
+        }
+    }
+}
+
+fn info(path: &Path, list: bool) -> Result<(), String> {
+    let img = Image::open(path)?;
+    let (tree, used) = read_image(&img)?;
+    match certificate(&img, &tree) {
+        Some(c) => {
+            println!("title     {}", c.title);
+            println!("title id  {:08X}", c.id);
+            println!("region    {}", region_name(c.region));
+            println!("version   {:08X}", c.version);
+        }
+        None => println!("title     none (no default.xbe with a certificate)"),
+    }
+    let parts = input_files(path);
+    let bytes: u64 = parts.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let kind = match img {
+        Image::Cci { .. } => "CCI",
+        _ if img.base() > 0 => "redump (with its video partition)",
+        _ => "XISO",
+    };
+    println!("image     {kind}, {} MiB in {} file{}", bytes >> 20, parts.len(), if parts.len() == 1 { "" } else { "s" });
+    let mut files = Vec::new();
+    all_files(&tree, "", &mut files);
+    let taken: u64 = scrubbed(&img, used, false).files.iter().map(|f| f.1).sum();
+    println!("game      {} MiB, {} MiB of them used by {} files", img.size() >> 20, taken >> 20, files.len());
+    if list {
+        println!("\n    sector        bytes  file");
+        let at = |src: &Src| if let Src::Image(at) = src { at / SECTOR } else { 0 };
+        files.sort_by_key(|f| at(&f.2));
+        for (path, size, src) in &files {
+            println!("{:>10} {size:>12}  {path}", at(src));
+        }
+    }
+    Ok(())
+}
+
+/// SHA-256 of the image as a drive would hold it: a split one joined, a CCI
+/// decompressed. Read on all cores, hashed in order.
+fn checksum(path: &Path, threads: usize) -> Result<(), String> {
+    let img = Image::open(path)?;
+    let total = img.base() + img.size();
+    let chunks = total.div_ceil(BUF as u64);
+    let read = |i: u64| -> io::Result<Vec<u8>> {
+        let at = i * BUF as u64;
+        let mut buf = vec![0u8; (total - at).min(BUF as u64) as usize];
+        match &img {
+            Image::Iso { parts, .. } => parts.read_at(&mut buf, at)?,
+            Image::Cci { cci, .. } => cci.read_at(&mut buf, at)?,
+        }
+        Ok(buf)
+    };
+    let mut hash = sha256::Sha256::new();
+    std::thread::scope(|s| -> Result<(), String> {
+        // Reader t brings chunks t, t + threads, ... and stays up to two ahead.
+        let readers: Vec<_> = (0..threads as u64)
+            .map(|t| {
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let read = &read;
+                s.spawn(move || {
+                    for i in (t..chunks).step_by(threads) {
+                        if send.send(read(i)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                receive
+            })
+            .collect();
+        let (t0, mut shown) = (Instant::now(), Instant::now());
+        for i in 0..chunks {
+            let data = readers[i as usize % threads].recv().map_err(|_| "a reader stopped")?.map_err(|e| e.to_string())?;
+            hash.update(&data);
+            if shown.elapsed() >= Duration::from_millis(250) {
+                shown = Instant::now();
+                progress((i + 1) * BUF as u64, total, t0);
+            }
+        }
+        Ok(())
+    })?;
+    eprintln!();
+    println!("{}  {}", hash.finish(), path.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------- compare
+
+/// One side of a comparison: an image, or a directory of files.
+struct Side {
+    img: Option<Image>,
+    files: BTreeMap<Vec<u8>, (String, u64, Src)>, // by path, upper case
+}
+
+impl Side {
+    fn open(path: &Path) -> Result<Side, String> {
+        let (img, tree) = if path.is_dir() {
+            (None, scan_dir(path)?)
+        } else {
+            let img = Image::open(path)?;
+            let tree = read_image(&img)?.0;
+            (Some(img), tree)
+        };
+        let mut files = Vec::new();
+        all_files(&tree, "", &mut files);
+        Ok(Side { img, files: files.into_iter().map(|f| (key(f.0.as_bytes()), f)).collect() })
+    }
+
+    fn read(&self, src: &Src, buf: &mut [u8], off: u64) -> io::Result<()> {
+        read_src(self.img.as_ref(), src, buf, off)
+    }
+}
+
+/// Compares two images' files, wherever they lie in the image. True if the same.
+fn compare(a: &Path, b: &Path, threads: usize) -> Result<bool, String> {
+    let (one, two) = (Side::open(a)?, Side::open(b)?);
+    let mut different = std::collections::BTreeSet::new();
+    let mut work: Vec<(&(String, u64, Src), &Src, u64, u64)> = Vec::new(); // file, the other's source, offset, length
+    for (k, f) in &one.files {
+        match two.files.get(k) {
+            None => {
+                different.insert(format!("only in {}: {}", a.display(), f.0));
+            }
+            Some(g) if g.1 != f.1 => {
+                different.insert(format!("different size: {} ({} and {} bytes)", f.0, f.1, g.1));
+            }
+            Some(g) => work.extend((0..f.1.div_ceil(PIECE)).map(|i| (f, &g.2, i * PIECE, PIECE.min(f.1 - i * PIECE)))),
+        }
+    }
+    for (_, f) in two.files.iter().filter(|(k, _)| !one.files.contains_key(*k)) {
+        different.insert(format!("only in {}: {}", b.display(), f.0));
+    }
+    let different = std::sync::Mutex::new(different);
+    let sizes: Vec<u64> = work.iter().map(|w| w.3).collect();
+    run_all(&sizes, threads, &|| {
+        let (mut x, mut y) = (vec![0u8; PIECE as usize], vec![0u8; PIECE as usize]);
+        let (work, different, one, two) = (&work, &different, &one, &two);
+        Box::new(move |i| {
+            let (f, other, off, len) = work[i];
+            let (x, y) = (&mut x[..len as usize], &mut y[..len as usize]);
+            one.read(&f.2, x, off)?;
+            two.read(other, y, off)?;
+            if x != y {
+                different.lock().unwrap().insert(format!("different: {}", f.0));
+            }
+            Ok(())
+        })
+    })?;
+    let different = different.into_inner().unwrap();
+    for d in &different {
+        println!("{d}");
+    }
+    if different.is_empty() {
+        println!("the same {} files", one.files.len());
+    }
+    Ok(different.is_empty())
+}
+
 // ---------------------------------------------------------------- main
 
 fn usage() -> ! {
     eprintln!(
-        "usage: xvbx x [-j n] <image> [dir]        extract (default dir: image name)\n\
-         \x20      xvbx c [-j n] [-s] <dir> [out]      build an image from a directory\n\
-         \x20      xvbx r [-j n] [-s] [-a] <image> [out]  rebuild an image, files packed tightly\n\
+        "usage: xvbx x <image> [dir]             extract (default dir: image name)\n\
+         \x20      xvbx c [-s] [-m] <dir> [out]     build an image from a directory\n\
+         \x20      xvbx r [-s] [-m] [-a|-z|-t] <image> [out]\n\
+         \x20                                       rebuild an image, files packed tightly\n\
+         \x20      xvbx b [-s] [-m] [-a|-z|-t] [-c] [-f] [-g l|r|lr|rl] <dir> <out dir>\n\
+         \x20                                       rebuild every image in a directory\n\
+         \x20      xvbx d <a> <b>                   compare the files of two images (or directories)\n\
+         \x20      xvbx i [-l] <image>              title and sizes (-l: list the files)\n\
+         \x20      xvbx h <image>                   SHA-256 (split: joined, CCI: decompressed)\n\
          <image>: XISO, redump image or CCI (a split set: its name.1.iso or name.1.cci).\n\
          [out] ending in .cci is written as CCI, otherwise XISO (default: <name>.iso).\n\
          \x20 -s  split into parts below 4 GiB (FATX): name.1.iso, name.2.iso, ...\n\
-         \x20 -a  r: copy the game partition as is, every sector (no repacking)\n\
-         \x20 -j  threads (default: all cores)"
+         \x20 -a  no repacking: copy the game partition as is, every sector\n\
+         \x20 -z  scrub: as -a, with the sectors no file uses zeroed\n\
+         \x20 -t  scrub and trim: as -z, and cut after the last used sector\n\
+         \x20 -m  a mounter too: a default.xbe that starts the image from the Xbox's disk\n\
+         \x20     (Cerbios), and the game's TitleImage.xbx. Implies -s, for b also -f\n\
+         \x20 -c  b: make CCIs, not XISOs\n\
+         \x20 -f  b: a folder for each game\n\
+         \x20 -g  b: folders by first letter (l), region (r) or both\n\
+         \x20 -j n  threads (default: all cores)"
     );
     exit(2);
 }
@@ -744,8 +1239,10 @@ fn usage() -> ! {
 fn base_name(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let l = s.to_ascii_lowercase();
+    // Not the ".1" of "Game v1.1.iso", unless a split set starts there.
+    let set = input_files(p).len() > 1 || !p.exists();
     for ext in [".1.cci", ".cci", ".1.iso", ".iso", ".xiso"] {
-        if l.ends_with(ext) {
+        if l.ends_with(ext) && (set || ext != ".1.iso") {
             return PathBuf::from(&s[..s.len() - ext.len()]);
         }
     }
@@ -755,23 +1252,42 @@ fn base_name(p: &Path) -> PathBuf {
 fn main() {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| usage());
-    let (mut split, mut all, mut threads, mut paths) = (false, false, 0usize, Vec::new());
+    let (mut split, mut keep, mut threads, mut paths) = (false, Keep::Files, 0usize, Vec::new());
+    let (mut cci, mut folders, mut list, mut mounter, mut group) = (false, false, false, false, String::new());
     while let Some(a) = args.next() {
+        // Options a command has no use for are refused, not ignored.
+        let for_cmd = |cmds: &str| if !cmds.contains(cmd.as_str()) { usage() };
         match a.as_str() {
-            "-s" => split = true,
-            "-a" => all = true,
+            "-s" => (split, _) = (true, for_cmd("crb")),
+            "-m" => (mounter, split, folders, _) = (true, true, true, for_cmd("crb")),
+            "-a" => (keep, _) = (Keep::All, for_cmd("rb")),
+            "-z" => (keep, _) = (Keep::Scrub, for_cmd("rb")),
+            "-t" => (keep, _) = (Keep::Trimmed, for_cmd("rb")),
+            "-c" => (cci, _) = (true, for_cmd("b")),
+            "-f" => (folders, _) = (true, for_cmd("b")),
+            "-l" => (list, _) = (true, for_cmd("i")),
+            "-g" => {
+                for_cmd("b");
+                group = args.next().filter(|g| ["l", "r", "lr", "rl"].contains(&g.as_str())).unwrap_or_else(|| usage());
+            }
             "-j" => threads = args.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| usage()),
-            "-h" | "--help" => usage(),
             _ if a.starts_with('-') => usage(),
             _ => paths.push(PathBuf::from(a)),
         }
     }
-    if paths.is_empty() || paths.len() > 2 {
+    let wanted = match cmd.as_str() {
+        "x" | "c" | "r" => 1..=2,
+        "b" | "d" => 2..=2,
+        "i" | "h" => 1..=1,
+        _ => usage(),
+    };
+    if !wanted.contains(&paths.len()) {
         usage();
     }
     if threads == 0 {
         threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     }
+    let make = Make { split, mounter, threads };
     let input = &paths[0];
     let t0 = Instant::now();
     let r = match cmd.as_str() {
@@ -781,37 +1297,65 @@ fn main() {
             if out.exists() && fs::read_dir(&out).map_or(true, |mut d| d.next().is_some()) {
                 return Err(format!("{}: exists and is not an empty directory", out.display()));
             }
-            extract(&img, &read_image(&img)?, &out, threads)
+            extract(&img, &read_image(&img)?.0, &out, threads)
         })(),
-        "c" | "r" => (|| {
+        "b" => batch(input, &paths[1], &Batch { keep, make, ext: if cci { "cci" } else { "iso" }, group: &group, folders }),
+        "i" => info(input, list),
+        "h" => checksum(input, threads),
+        "d" => match compare(input, &paths[1], threads) {
+            Ok(false) => exit(1),
+            r => r.map(|_| ()),
+        },
+        _ => (|| {
             let out = paths.get(1).cloned().unwrap_or_else(|| {
                 let b = base_name(input.to_string_lossy().trim_end_matches(std::path::is_separator).as_ref());
                 PathBuf::from(format!("{}{}.iso", b.display(), if cmd == "r" { ".rebuilt" } else { "" }))
             });
-            // Neither the output nor a part of it may replace the input.
-            let inputs: Vec<PathBuf> = input_files(input).iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
-            let parts = (1..=9).filter(|_| split).map(|n| part_name(&out, n));
-            if parts.chain([out.clone()]).any(|p| fs::canonicalize(p).is_ok_and(|p| inputs.contains(&p))) {
-                return Err("output is the input".into());
+            let out = if split { fatx_output(&out)? } else { out };
+            check_output(input, &out, split)?;
+            if let Some(dir) = out.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
             if cmd == "c" {
-                build(layout(scan_dir(input)?)?, None, &out, split, threads)
+                create(input, &out, make)
             } else {
-                let img = Image::open(input)?;
-                let l = if all {
-                    // the game partition as one piece: every sector, where it was
-                    let sectors = img.size() / SECTOR;
-                    Layout { tables: Vec::new(), files: vec![(0, sectors * SECTOR, Src::Image(0))], sectors }
-                } else {
-                    layout(read_image(&img)?)?
-                };
-                build(l, Some(&img), &out, split, threads)
+                rebuild(&Image::open(input)?, &out, keep, make)
             }
         })(),
-        _ => usage(),
     };
     if let Err(e) = r {
         fail(e);
     }
-    eprintln!("done in {:.1} s", t0.elapsed().as_secs_f64());
+    if cmd != "i" {
+        eprintln!("done in {:.1} s", t0.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatx_names() {
+        assert_eq!(fatx_name("Halo - Combat Evolved (USA)"), "Halo - Combat Evolved (USA)");
+        assert_eq!(fatx_name("Need for Speed - Underground 2 (USA) (En,Fr,De)"), "Need for Speed - Underground 2 (USA)");
+        assert_eq!(fatx_name("What? Me+You: Pok\u{e9}mon"), "What MeYou Pokmon");
+        assert_eq!(fatx_name(&"x".repeat(60)).len(), 36);
+    }
+
+    #[test]
+    fn output_names_for_fatx() {
+        let out = |p: &str| fatx_output(Path::new(p)).map(|p| p.to_string_lossy().to_string());
+        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).iso").unwrap(), "no/Broken Sword - The Sleeping Dragon.iso");
+        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).cci").unwrap(), "no/Broken Sword - The Sleeping Dragon.cci");
+        assert_eq!(out("no/Halo (USA).rebuilt.iso").unwrap(), "no/Halo (USA).rebuilt.iso");
+        assert_eq!(out("no/Panzer Dragoon Orta (USA) (En,Ja).rebuilt.iso").unwrap(), "no/Panzer Dragoon Orta (USA).rebuilt.iso");
+        assert!(out("no/???.iso").is_err());
+    }
+
+    #[test]
+    fn ranges_are_cut_at_parts() {
+        assert_eq!(cut(5, 20, 10), [(0, 5, 0, 5), (1, 0, 5, 10), (2, 0, 15, 5)]);
+        assert_eq!(cut(10, 3, 10), [(1, 0, 0, 3)]);
+    }
 }

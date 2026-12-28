@@ -8,3 +8,4 @@ debian/debhelper-build-stamp
 packaging/arch/src/
 packaging/arch/pkg/
 packaging/arch/*.pkg.tar.*
+!src/mounter.bin

@@ -4,6 +4,7 @@
 //! again and compared, and written in order by one writer.
 
 use crate::lz4;
+use crate::parts::PART_SIZE;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -14,7 +15,6 @@ use std::time::Instant;
 
 pub const SECTOR: usize = 2048;
 const COMPRESSED_BELOW: usize = SECTOR - 8; // libCCI stores a sector compressed below this
-const SPLIT_LIMIT: u64 = 0xFFFF_FFFF; // largest FATX file
 const BATCH: u64 = 512; // sectors per work item
 
 /// Compressed blocks of a run of sectors, as they go into the file.
@@ -93,11 +93,10 @@ impl Part {
 
 /// Writes sectors [0, total) to `out` (or out-stem.N.cci parts with `split`).
 /// `read(first, buf)` fills buf with sectors starting at `first`; it is called
-/// from all threads at once. Sectors where `used` is false are zeroed.
+/// from all threads at once.
 /// Prints progress to stderr; returns the files written, with their names.
 pub fn write(
     read: &(dyn Fn(u64, &mut [u8]) -> Result<(), String> + Sync),
-    used: Option<&[bool]>,
     total: u64,
     out: &Path,
     split: bool,
@@ -132,10 +131,7 @@ pub fn write(
                     let mut buf = vec![0u8; count * SECTOR];
                     read(first, &mut buf)?;
                     let mut batch = Batch { data: Vec::with_capacity(buf.len() / 2), blocks: Vec::with_capacity(count) };
-                    for (k, sector) in buf.chunks_mut(SECTOR).enumerate() {
-                        if used.is_some_and(|u| !u[first as usize + k]) {
-                            sector.fill(0);
-                        }
+                    for (k, sector) in buf.chunks(SECTOR).enumerate() {
                         let start = batch.data.len();
                         let lz4 = encode(sector, &mut batch.data).map_err(|e| format!("sector {}: {e}", first as usize + k))?;
                         batch.blocks.push(((batch.data.len() - start) as u32, lz4));
@@ -165,7 +161,7 @@ pub fn write(
                     for &(len, lz4) in &batch.blocks {
                         let block = &batch.data[at..at + len as usize];
                         at += len as usize;
-                        if split && !part.index.is_empty() && part.size_with(block.len()) > SPLIT_LIMIT {
+                        if split && !part.index.is_empty() && part.size_with(block.len()) > PART_SIZE {
                             let next = Part::create(tmp(parts.len() + 2))?;
                             parts.push(std::mem::replace(&mut part, next).finish()?);
                         }
