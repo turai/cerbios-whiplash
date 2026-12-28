@@ -2075,7 +2075,8 @@ static void add_switches(void)
 
 static void title_loaded(void)
 {
-    if (CerbiosTitleId == TITLE_NFSU2) {
+    // An image's mounter (xvbx -m, Repackinator) has the game's title id, not its code.
+    if (CerbiosTitleId == TITLE_NFSU2 && MmIsAddressValid((PVOID)G_CLOCK_READ)) {
         read_options();  // per launch, so an ini edit needs no reboot
         apply_nfsu2();
         note(race_interval == INTERVAL_NOW ? "NFSU2: no vsync (test)" : race_interval ? "NFSU2: races at 30 fps" : "NFSU2: races at up to 60 fps");
