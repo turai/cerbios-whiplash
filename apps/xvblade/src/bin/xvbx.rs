@@ -5,9 +5,9 @@
 //!   xvbx r [-j n] [-s] [-a] <image> [out] rebuild: repack the files tightly
 //!                                        (-a: keep every sector, layout as is)
 //!
-//! <image> is an XISO, a redump image (game partition) or a CCI (name.cci, or
-//! name.1.cci of a split set). [out] ending in .cci is written as CCI (LZ4,
-//! every sector checked, -s splits it for FATX), anything else as XISO. A
+//! <image> is an XISO, a redump image (game partition) or a CCI; name.1.iso or
+//! name.1.cci opens a split set. [out] ending in .cci is written as CCI (LZ4,
+//! every sector checked), anything else as XISO; -s splits either for FATX. A
 //! rebuild keeps only the files: padding, video partition and unused sectors
 //! go. Copies between plain files use copy_file_range (block cloning on ZFS,
 //! btrfs, XFS); files are cut into 8 MiB pieces so one big file uses all cores.
@@ -38,6 +38,9 @@ const VOLUME_SECTOR: u64 = 32;
 const MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 const PIECE: u64 = 8 << 20; // work item
 const BUF: usize = 4 << 20;
+// A split XISO's part: 4080 MiB. Below FATX's 4 GiB also when rounded up to
+// clusters, and whole pieces, so copies stay aligned for block cloning.
+const ISO_PART: u64 = 0xFF00_0000;
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("xvbx: {msg}");
@@ -89,37 +92,83 @@ fn copy_range(src: &File, mut so: u64, dst: &File, mut d: u64, mut len: u64) -> 
 
 // ---------------------------------------------------------------- sources
 
+/// An image's files: the path itself, or a split set's parts in order. The
+/// set is opened by name.1.<ext>, or by name.<ext> when only its parts exist.
+fn image_files(path: &Path, ext: &str) -> Vec<PathBuf> {
+    let name = path.to_string_lossy();
+    let lower = name.to_ascii_lowercase();
+    let stem = if lower.ends_with(&format!(".1.{ext}")) {
+        &name[..name.len() - ext.len() - 3]
+    } else if lower.ends_with(&format!(".{ext}")) && !path.exists() {
+        &name[..name.len() - ext.len() - 1]
+    } else {
+        return vec![path.to_path_buf()];
+    };
+    let given = &name[name.len() - ext.len()..]; // as the user spelled it
+    (1..).map(|n| PathBuf::from(format!("{stem}.{n}.{given}"))).take_while(|p| p.exists()).collect()
+}
+
+fn is_cci(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cci"))
+}
+
+fn input_files(path: &Path) -> Vec<PathBuf> {
+    image_files(path, if is_cci(path) { "cci" } else { "iso" })
+}
+
+/// The files of an XISO, one after the other: (file, size).
+struct Parts(Vec<(File, u64)>);
+
+impl Parts {
+    fn size(&self) -> u64 {
+        self.0.iter().map(|p| p.1).sum()
+    }
+
+    /// Calls f(file, offset in it, length, bytes before it) for each part of a range.
+    fn each(&self, mut off: u64, len: u64, f: &mut dyn FnMut(&File, u64, u64, u64) -> io::Result<()>) -> io::Result<()> {
+        let mut at = 0;
+        for (file, size) in &self.0 {
+            if at == len {
+                break;
+            }
+            if off >= *size {
+                off -= size;
+                continue;
+            }
+            let n = (len - at).min(size - off);
+            f(file, off, n, at)?;
+            (at, off) = (at + n, 0);
+        }
+        if at < len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
 enum Image {
-    Iso { file: File, base: u64, size: u64 },
+    Iso { parts: Parts, base: u64 },
     Cci { cci: cci::Cci, base: u64 },
 }
 
 impl Image {
     fn open(path: &Path) -> Result<Image, String> {
         let err = |e: io::Error| format!("{}: {e}", path.display());
-        let name = path.to_string_lossy();
-        let mut img = if name.to_ascii_lowercase().ends_with(".cci") {
-            let lower = name.to_ascii_lowercase();
-            // name.1.cci, or name.cci when only its parts exist: name.1.cci, name.2.cci, ...
-            let stem = if lower.ends_with(".1.cci") {
-                Some(&name[..name.len() - 6])
-            } else if !path.exists() {
-                Some(&name[..name.len() - 4])
-            } else {
-                None
-            };
-            let paths: Vec<PathBuf> = match stem {
-                Some(stem) => (1..).map(|n| PathBuf::from(format!("{stem}.{n}.cci"))).take_while(|p| p.exists()).collect(),
-                None => vec![path.to_path_buf()],
-            };
-            if paths.is_empty() {
-                return Err(format!("{}: no such file, nor a split set of it", path.display()));
-            }
+        let paths = input_files(path);
+        if paths.is_empty() {
+            return Err(format!("{}: no such file, nor a split set of it", path.display()));
+        }
+        let mut img = if is_cci(path) {
             Image::Cci { cci: cci::Cci::open(&paths).map_err(err)?, base: 0 }
         } else {
-            let file = File::open(path).map_err(err)?;
-            let size = file.metadata().map_err(err)?.len();
-            Image::Iso { file, base: 0, size }
+            let mut parts = Vec::new();
+            for p in &paths {
+                let err = |e: io::Error| format!("{}: {e}", p.display());
+                let file = File::open(p).map_err(err)?;
+                let size = file.metadata().map_err(err)?.len();
+                parts.push((file, size));
+            }
+            Image::Iso { parts: Parts(parts), base: 0 }
         };
         for base in [0, REDUMP_GAME_PARTITION] {
             let mut m = [0u8; 20];
@@ -136,14 +185,16 @@ impl Image {
     /// Reads game-partition bytes.
     fn read(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
         match self {
-            Image::Iso { file, base, .. } => file.read_exact_at(buf, base + off),
+            Image::Iso { parts, base } => parts.each(base + off, buf.len() as u64, &mut |file, o, n, at| {
+                file.read_exact_at(&mut buf[at as usize..(at + n) as usize], o)
+            }),
             Image::Cci { cci, base } => cci.read_at(buf, base + off),
         }
     }
 
     fn size(&self) -> u64 {
         match self {
-            Image::Iso { size, base, .. } => size - base,
+            Image::Iso { parts, base } => parts.size() - base,
             Image::Cci { cci, base } => cci.size - base,
         }
     }
@@ -328,7 +379,9 @@ fn run_jobs(jobs: &[Job], img: Option<&Image>, dst: &(dyn Fn(usize) -> io::Resul
                                 }
                                 copy_range(&open_src.as_ref().unwrap().1, j.src_off, out, j.dst_off, j.len)
                             }
-                            (Src::Image(_), Some(Image::Iso { file, base, .. })) => copy_range(file, base + j.src_off, out, j.dst_off, j.len),
+                            (Src::Image(_), Some(Image::Iso { parts, base })) => parts.each(base + j.src_off, j.len, &mut |file, o, n, at| {
+                                copy_range(file, o, out, j.dst_off + at, n)
+                            }),
                             (Src::Image(_), Some(im)) => SCRATCH.with(|b| {
                                 let buf = &mut b.borrow_mut()[..];
                                 let mut at = 0;
@@ -595,34 +648,80 @@ fn read_layout(l: &Layout, img: Option<&Image>, first: u64, buf: &mut [u8]) -> R
 
 fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize) -> Result<(), String> {
     eprintln!("{} files, {} MiB", l.files.len(), l.sectors * SECTOR >> 20);
-    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("cci")) {
+    if is_cci(out) {
         let read = |first: u64, buf: &mut [u8]| read_layout(&l, img, first, buf);
         for name in cciw::write(&read, None, l.sectors, out, split, threads)? {
             println!("{}  {} MiB", name.display(), fs::metadata(&name).map_or(0, |m| m.len()) >> 20);
         }
         return Ok(());
     }
-    let tmp = PathBuf::from(format!("{}.tmp", out.display()));
-    let r = (|| {
-        let f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        f.set_len(l.sectors * SECTOR).map_err(|e| e.to_string())?;
+    let total = l.sectors * SECTOR;
+    let part_size = if split { ISO_PART } else { total };
+    let sizes: Vec<u64> = (0..total.div_ceil(part_size)).map(|k| part_size.min(total - k * part_size)).collect();
+    let names: Vec<PathBuf> = match sizes.len() {
+        1 => vec![out.to_path_buf()],
+        n => (1..=n).map(|n| part_name(out, n)).collect(),
+    };
+    let tmps: Vec<PathBuf> = names.iter().map(|n| PathBuf::from(format!("{}.tmp", n.display()))).collect();
+    let open = |k: usize| OpenOptions::new().write(true).open(&tmps[k]);
+    let r = (|| -> Result<(), String> {
+        for (tmp, size) in tmps.iter().zip(&sizes) {
+            File::create(tmp).and_then(|f| f.set_len(*size)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
         for (sector, t) in &l.tables {
-            f.write_all_at(t, sector * SECTOR).map_err(|e| e.to_string())?;
+            for (k, at, from, len) in cut(sector * SECTOR, t.len() as u64, part_size) {
+                open(k).and_then(|f| f.write_all_at(&t[from as usize..(from + len) as usize], at)).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut whole = Vec::new();
+        for (sector, size, src) in &l.files {
+            pieces(src, *size, 0, sector * SECTOR, &mut whole);
         }
         let mut jobs = Vec::new();
-        for (sector, size, src) in &l.files {
-            pieces(src, *size, 0, sector * SECTOR, &mut jobs);
+        for j in &whole {
+            for (dst, dst_off, from, len) in cut(j.dst_off, j.len, part_size) {
+                jobs.push(Job { src: j.src.clone(), src_off: j.src_off + from, dst, dst_off, len });
+            }
         }
-        let open = |_| OpenOptions::new().write(true).open(&tmp);
         run_jobs(&jobs, img, &open, threads)?;
-        fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))
+        for (tmp, name) in tmps.iter().zip(&names) {
+            fs::rename(tmp, name).map_err(|e| format!("{}: {e}", name.display()))?;
+        }
+        Ok(())
     })();
     if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+        for tmp in &tmps {
+            let _ = fs::remove_file(tmp);
+        }
     }
     r?;
-    println!("{}  {} MiB", out.display(), l.sectors * SECTOR >> 20);
+    for (name, size) in names.iter().zip(&sizes) {
+        println!("{}  {} MiB", name.display(), size >> 20);
+    }
     Ok(())
+}
+
+/// Cuts a range of the image at the parts' ends: (part, offset in it, bytes
+/// of the range before it, length).
+fn cut(off: u64, len: u64, part_size: u64) -> Vec<(usize, u64, u64, u64)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < len {
+        let (k, at) = ((off + from) / part_size, (off + from) % part_size);
+        let n = (len - from).min(part_size - at);
+        out.push((k as usize, at, from, n));
+        from += n;
+    }
+    out
+}
+
+/// Part n of a split output: name.n.cci (as cciw names them) or name.n.iso.
+fn part_name(out: &Path, n: usize) -> PathBuf {
+    if is_cci(out) {
+        PathBuf::from(format!("{}.{n}.cci", out.with_extension("").display()))
+    } else {
+        PathBuf::from(format!("{}.{n}.iso", base_name(out).display()))
+    }
 }
 
 // ---------------------------------------------------------------- main
@@ -632,20 +731,20 @@ fn usage() -> ! {
         "usage: xvbx x [-j n] <image> [dir]        extract (default dir: image name)\n\
          \x20      xvbx c [-j n] [-s] <dir> [out]      build an image from a directory\n\
          \x20      xvbx r [-j n] [-s] [-a] <image> [out]  rebuild an image, files packed tightly\n\
-         <image>: XISO, redump image or CCI (name.1.cci for a split set).\n\
+         <image>: XISO, redump image or CCI (a split set: its name.1.iso or name.1.cci).\n\
          [out] ending in .cci is written as CCI, otherwise XISO (default: <name>.iso).\n\
-         \x20 -s  CCI: split into parts below 4 GiB (FATX)\n\
+         \x20 -s  split into parts below 4 GiB (FATX): name.1.iso, name.2.iso, ...\n\
          \x20 -a  r: copy the game partition as is, every sector (no repacking)\n\
          \x20 -j  threads (default: all cores)"
     );
     exit(2);
 }
 
-/// "game.1.cci" -> "game", "game.iso" -> "game"
+/// "game.1.cci" -> "game", "game.1.iso" -> "game", "game.iso" -> "game"
 fn base_name(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let l = s.to_ascii_lowercase();
-    for ext in [".1.cci", ".cci", ".iso", ".xiso"] {
+    for ext in [".1.cci", ".cci", ".1.iso", ".iso", ".xiso"] {
         if l.ends_with(ext) {
             return PathBuf::from(&s[..s.len() - ext.len()]);
         }
@@ -689,7 +788,10 @@ fn main() {
                 let b = base_name(input.to_string_lossy().trim_end_matches(std::path::is_separator).as_ref());
                 PathBuf::from(format!("{}{}.iso", b.display(), if cmd == "r" { ".rebuilt" } else { "" }))
             });
-            if out.exists() && fs::canonicalize(&out).ok() == fs::canonicalize(input).ok() {
+            // Neither the output nor a part of it may replace the input.
+            let inputs: Vec<PathBuf> = input_files(input).iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+            let parts = (1..=9).filter(|_| split).map(|n| part_name(&out, n));
+            if parts.chain([out.clone()]).any(|p| fs::canonicalize(p).is_ok_and(|p| inputs.contains(&p))) {
                 return Err("output is the input".into());
             }
             if cmd == "c" {

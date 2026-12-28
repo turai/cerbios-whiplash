@@ -103,12 +103,19 @@ xvbx x [-j n] <image> [dir]          extract (default dir: the image's name)
 xvbx c [-j n] [-s] <dir> [out]       build an image from a directory
 xvbx r [-j n] [-s] [-a] <image> [out] rebuild: files only, packed tightly
 xvbx r game.iso game.cci             e.g. XISO or redump image -> CCI
+xvbx r -s redump.iso game.iso        e.g. split XISO for the Xbox's disk
 ```
 
-- `<image>` is an XISO, a redump image (its game partition) or a CCI
-  (`name.1.cci`, or `name.cci` when only the parts exist, opens a split set).
+- `<image>` is an XISO, a redump image (its game partition) or a CCI.
+  `name.1.iso` or `name.1.cci` opens a split set, and so does `name.iso` or
+  `name.cci` when only the parts exist.
 - `[out]` ending in `.cci` is written as CCI, anything else as an XISO.
   Default: `<name>.iso`, or `<name>.rebuilt.iso` for `r`.
+- `-s` splits the output for FATX, which holds no file of 4 GiB or more:
+  `out.1.iso`, `out.2.iso`, or `out.1.cci`, `out.2.cci`. An image that fits in
+  one file stays `out.iso` or `out.cci`. An XISO is cut every 4080 MiB; the
+  parts put back together are the unsplit image. Split XISOs are for the
+  Xbox's own disk: xvblade does not join them.
 - A rebuilt image holds the volume descriptor, the directory tables (balanced
   trees, sorted case-insensitively) and the files back to back: padding,
   unused sectors and the video partition are gone. Building the extracted
@@ -118,9 +125,7 @@ xvbx r game.iso game.cci             e.g. XISO or redump image -> CCI
   loses its video partition).
 - CCI: each sector is a separate LZ4 block, compressed on all cores. Every
   compressed sector is decoded again and compared before it is written; a
-  sector that doesn't shrink below 2040 bytes is stored raw. `-s` splits the
-  output for FATX: `out.1.cci`, `out.2.cci`, each below 4 GiB; an image that
-  fits in one file stays `out.cci`.
+  sector that doesn't shrink below 2040 bytes is stored raw.
 - Files are cut into 8 MiB pieces and copied on all cores (`-j`). Copies
   between plain files use `copy_file_range` on Linux, so ZFS, btrfs and XFS clone
   blocks instead of copying them.

@@ -185,6 +185,9 @@ a real Xbox yet. The Linux one has.
 
 `xvbx`, also in the zip, is a **fast** XISO and CCI packer. It makes images
 smaller: `./xvbx r game.iso game.cci` (`.\xvbx.exe` on Windows).
+For the Xbox's own disk, `-s` splits either format into parts below 4 GiB:
+`./xvbx r -s redump.iso game.iso` makes `game.1.iso` and `game.2.iso`, or just
+`game.iso` if it fits in one.
 
 ## If the Xbox does not start properly
 
