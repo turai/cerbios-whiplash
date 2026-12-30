@@ -89,6 +89,7 @@ starting.
 | You want | Copy |
 |---|---|
 | Games from a PC or NAS over the network | `netcore.dll`, `netiso.dll` |
+| Games and files from a USB stick (in testing) | `usbpad.dll`, `usbdrive.dll`, `fatfsd.dll` |
 | USB controllers, and Bluetooth ones (see below) | `usbpad.dll` |
 | Headsets on those controllers (in testing) | `usbpad.dll`, `voicepad.dll` |
 | Autofire and macros (in testing) | `usbpad.dll`, `padmacro.dll`, and the menu's two files |

@@ -74,6 +74,11 @@ const char *host_pad_type(int player);  // the wired pad on a port, for people; 
 bool host_pad_light(int player);   // that pad is a DualSense
 bool host_plugged(int player);     // something is plugged into this port
 VOID NTAPI host_thread(PVOID context);  // finds devices; never returns
+// for a class driver (api.h version 6)
+bool host_usb_class(const USBPAD_CLASS *driver);
+bool host_usb_start(void);
+int host_usb_control(int id, u8 type, u8 request, u16 value, u16 index, u16 length, void *data);
+int host_usb_bulk(int id, USBPAD_BULK *pieces, int count, ULONG timeout_ms);
 
 // btpad.c: Bluetooth pads from a Pico W Modxo
 bool btpad_start(void);            // passive; false: no Modxo with btpad

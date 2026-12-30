@@ -47,13 +47,18 @@ typedef struct CERBIOS_BUILD {
     unsigned long contiguous_limit;   /* kernel, MmAllocateContiguousMemoryEx: just after "mov ecx, 0x3FDF" (64 MB), the 5 bytes
                                          that compare with it (loader.c: allow_high_memory) */
     unsigned long text_gap;           /* 16 unused bytes after the kernel's .text, taken by the loader for the above */
+    unsigned long disk_partitions;    /* kernel: \Device\Harddisk0\PartitionN is a table: 20 device pointers (0: the whole
+                                         disk), NULL until the partition is first opened; then 20 for Harddisk1 (usbdrive) */
+    unsigned long mount_call;         /* kernel, IopMountVolume: "call fatx_mount", for every device that is no disc (fatfsd) */
+    unsigned long fatx_mount;         /* kernel: NTSTATUS __stdcall FatxMountVolume(PDEVICE_OBJECT) */
 } CERBIOS_BUILD;
 
 static const CERBIOS_BUILD cerbios_builds[] = {
     { "3.1.0", 0x8006B710u, 0x800420C0u, 0x80047FC4u, 0x80047FC8u, 0x80047FE0u, 0x80067636u, 0x80069A7Au,
       0x8006A3C7u, 0x8006796Cu, 0x8006A6D4u, 0x80067AF6u, 0x800689F7u, 0x80048340u, 0x8002D20Bu, 0x800126D0u,
       0x8002CED3u, 0x80023ECEu, 0x80023CEBu, 0x80048DC4u, 0x3Cu, 0x800420A4u, 0x1Cu, 0x8004316Cu,
-      { 0x8005928Fu, 0x800593A7u }, 0x80022563u, 0x8003E930u },
+      { 0x8005928Fu, 0x800593A7u }, 0x80022563u, 0x8003E930u, 0x80047C20u, 0x8001D8E6u,
+      0x8002DD9Au },
 };
 
 /* The running build, or 0. The version string is in the overlay, which is

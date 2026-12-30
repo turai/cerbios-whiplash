@@ -10,7 +10,8 @@
 // Schedule: the HCCA's 32 interrupt slots all point at one skipped anchor
 // ED, so every interrupt ED linked behind it is polled every frame; the
 // control list is another skipped anchor with each device's EP0 ED behind
-// it. Transfers use the usual dummy-TD scheme (an ED is idle when HeadP ==
+// it, and the bulk list is a third for drives (usbdrive, api.h version 6).
+// Transfers use the usual dummy-TD scheme (an ED is idle when HeadP ==
 // TailP). EDs and TDs only get appended, so the controller never sees a
 // half-built entry.
 #include "usbpad.h"
@@ -66,6 +67,8 @@
 // player lights) goes by front port.
 #define FRONT(root) (((root) + 2) & 3)
 #define TDS_PER_ED 4
+#define BULK_DEVICES 2
+#define BULK_TDS 12  // 64 KB at two pages a TD (9 if it does not start a page), a command before or a status after it, the dummy
 
 typedef struct { volatile u32 flags, tail, head, next; } Ed;
 typedef struct { volatile u32 flags, buffer, next, end; } Td;
@@ -76,6 +79,14 @@ typedef struct __attribute__((aligned(16))) {
     u32 dummy;                          // index of the TD the ED's TailP points at
     u32 first, count;                   // the transfer in flight: TD indexes
 } Pipe;
+
+// A drive's: more TDs, and how long each one's data is.
+typedef struct __attribute__((aligned(16))) {
+    Ed ed;
+    Td td[BULK_TDS];
+    u32 dummy, first, count;
+    u16 length[BULK_TDS];
+} BulkPipe;
 
 // One allocation, physically contiguous: the HCCA first (256-byte aligned).
 typedef struct {
@@ -90,6 +101,8 @@ typedef struct {
     u8 out_data[MAX_DEVICES][64];
     Pipe headset_in[PLAYERS], headset_out[PLAYERS];  // 360 pads' headsets
     u8 headset_in_data[PLAYERS][32], headset_out_data[PLAYERS][32];
+    Pipe bulk_anchor;
+    BulkPipe bulk_in[BULK_DEVICES], bulk_out[BULK_DEVICES];
 } Memory;
 
 static Memory *memory;
@@ -119,6 +132,11 @@ typedef struct {
     bool audio_on;
     struct Headset *headset;  // a 360 pad's codec, while it runs
     u16 vendor, product;
+    // no pad, but a bulk endpoint each way: for the class driver
+    u8 klass, subclass, protocol, interface;
+    u8 bulk_in, bulk_out;    // the endpoints' addresses
+    u16 bulk_in_size, bulk_out_size;
+    bool offered;
 } Device;
 
 static Device devices[MAX_DEVICES];
@@ -217,7 +235,13 @@ static u32 ed_flags(u32 address, u32 endpoint, u32 max_packet, bool low_speed)
     return address | endpoint << 7 | (low_speed ? ED_LOW_SPEED : 0) | max_packet << 16;
 }
 
-// Returns bytes moved in the data stage, or -1.
+// The setup packet and its data have one buffer: one request at a time, from
+// whichever thread (the class driver's, too).
+static KEVENT control_free;
+static void control_lock(void) { KeWaitForSingleObject(&control_free, Executive, KernelMode, FALSE, NULL); }
+static void control_unlock(void) { KeSetEvent(&control_free, 0, FALSE); }
+
+// Returns bytes moved in the data stage, or -1. With the lock.
 static int control(Device *d, int index, u8 type, u8 request, u16 value, u16 windex, u16 length, void *data)
 {
     Pipe *pipe = &memory->control[index];
@@ -267,7 +291,225 @@ static int device_index(Device *d) { return (int)(d - devices); }
 
 static int request(Device *d, u8 type, u8 req, u16 value, u16 index, u16 length, void *data)
 {
-    return control(d, device_index(d), type, req, value, index, length, data);
+    control_lock();
+    int result = control(d, device_index(d), type, req, value, index, length, data);
+    control_unlock();
+    return result;
+}
+
+// --- bulk transfers, for a class driver (api.h version 6: usbdrive) -----------
+
+#define HEAD_HALTED 1u
+#define HEAD_TOGGLE 2u  // the next packet is DATA1
+
+static struct Bulk {
+    int id;            // 0: free
+    Device *device;
+    volatile bool running;
+    KEVENT done;
+} bulks[BULK_DEVICES];
+static const USBPAD_CLASS *volatile class_driver;
+
+static struct Bulk *bulk_of(int id)
+{
+    for (int i = 0; i < BULK_DEVICES; i++)
+        if (id && bulks[i].id == id) return &bulks[i];
+    return NULL;
+}
+
+static bool bulk_idle(const BulkPipe *p) { return (p->ed.head & ~0xFu) == p->ed.tail; }
+
+static void bulk_pipe_init(BulkPipe *p, u32 flags)
+{
+    *p = (BulkPipe){ 0 };
+    p->ed.flags = flags;
+    p->ed.tail = p->ed.head = physical(&p->td[0]);
+    link_after(&memory->bulk_anchor, (Pipe *)p);
+}
+
+// The pieces that go this pipe's way, as TDs behind the dummy; false: too long. The controller starts on them at once.
+static bool bulk_queue(BulkPipe *p, const USBPAD_BULK *pieces, int count, bool in, u32 packet)
+{
+    u32 index = p->dummy, last = BULK_TDS;
+    p->first = index;
+    p->count = 0;
+    for (int i = 0; i < count; i++) {
+        if (pieces[i].in != in) continue;
+        u32 at = (u32)MmGetPhysicalAddress(pieces[i].data), left = pieces[i].length;
+        while (left) {
+            u32 n = 8192 - (at & 4095);  // a TD reaches into two pages
+            if (n < left) n -= n % packet;
+            else n = left;
+            if (p->count == BULK_TDS - 1) return false;
+            u32 next = (index + 1) % BULK_TDS;
+            p->td[index] = (Td){ (in ? TD_IN : TD_OUT) | TD_NO_INTERRUPT | TD_NOT_ACCESSED, at, physical(&p->td[next]), at + n - 1 };
+            p->length[index] = (u16)n;
+            p->count++;
+            last = index;
+            index = next;
+            at += n;
+            left -= n;
+        }
+    }
+    if (last == BULK_TDS) return true;  // nothing this way
+    // less than asked for is fine at the end only: anywhere else it would put what follows in the wrong place
+    if (in) p->td[last].flags |= TD_ROUNDING;
+    p->td[index] = (Td){ 0 };
+    p->dummy = index;
+    p->ed.tail = physical(&p->td[index]);
+    return true;
+}
+
+// Takes back what the controller has not done. It keeps the toggle. Passive.
+static void bulk_stop(BulkPipe *p)
+{
+    if (bulk_idle(p) && !(p->ed.head & HEAD_HALTED)) return;
+    p->ed.flags |= ED_SKIP;
+    sleep_ms(2);  // it may still be in it this frame
+    KIRQL irql = KeRaiseIrqlToDpcLevel();
+    p->ed.head = p->ed.tail | (p->ed.head & HEAD_TOGGLE);
+    p->ed.flags &= ~ED_SKIP;
+    KfLowerIrql(irql);
+}
+
+// What became of each piece, and the first thing that went wrong.
+static u32 bulk_count(const BulkPipe *p, USBPAD_BULK *pieces, int count, bool in)
+{
+    u32 t = 0, code = 0;
+    for (int i = 0; i < count; i++) {
+        if (pieces[i].in != in) continue;
+        pieces[i].moved = 0;
+        for (u32 left = pieces[i].length; left && t < p->count; t++) {
+            u32 k = (p->first + t) % BULK_TDS, n = p->length[k], c = p->td[k].flags >> 28;
+            left -= n;
+            if (c >= 14) continue;  // not done
+            pieces[i].moved += p->td[k].buffer ? n - (p->td[k].end + 1 - p->td[k].buffer) : n;
+            if (c && !code) code = c;
+        }
+    }
+    return code;
+}
+
+int host_usb_bulk(int id, USBPAD_BULK *pieces, int count, ULONG timeout_ms)
+{
+    for (int i = 0; i < count; i++) pieces[i].moved = 0;
+    KIRQL irql = KeRaiseIrqlToDpcLevel();
+    struct Bulk *b = bulk_of(id);
+    if (!b) {
+        KfLowerIrql(irql);
+        return USBPAD_USB_GONE;
+    }
+    int n = (int)(b - bulks);
+    BulkPipe *in = &memory->bulk_in[n], *out = &memory->bulk_out[n];
+    KeResetEvent(&b->done);
+    if (!bulk_queue(in, pieces, count, true, b->device->bulk_in_size) || !bulk_queue(out, pieces, count, false, b->device->bulk_out_size)) {
+        KfLowerIrql(irql);
+        bulk_stop(in);
+        return USBPAD_USB_ERROR;
+    }
+    b->running = true;  // host_poll looks for its end
+    REG(HC_COMMAND) = 0x04;  // BulkListFilled
+    KfLowerIrql(irql);
+
+    LARGE_INTEGER limit = { .QuadPart = -(LONGLONG)timeout_ms * 10000 };
+    bool late = KeWaitForSingleObject(&b->done, Executive, KernelMode, FALSE, &limit) == STATUS_TIMEOUT;
+    if (b->id != id) return USBPAD_USB_GONE;
+    b->running = false;
+    bulk_stop(in);
+    bulk_stop(out);
+    u32 code_out = bulk_count(out, pieces, count, false), code_in = bulk_count(in, pieces, count, true);
+    if (code_out == 4 || code_in == 4) return USBPAD_USB_STALL;
+    if (code_out) return USBPAD_USB_ERROR;
+    if (code_in) return code_in == 9 ? USBPAD_USB_SHORT : USBPAD_USB_ERROR;
+    return late ? USBPAD_USB_TIMEOUT : USBPAD_USB_OK;
+}
+
+// From host_poll.
+static void bulk_poll(void)
+{
+    for (int i = 0; i < BULK_DEVICES; i++) {
+        struct Bulk *b = &bulks[i];
+        if (!b->running) continue;
+        const BulkPipe *in = &memory->bulk_in[i], *out = &memory->bulk_out[i];
+        bool halted = (in->ed.head | out->ed.head) & HEAD_HALTED;
+        if (!halted && !(bulk_idle(in) && bulk_idle(out))) continue;
+        b->running = false;
+        KeSetEvent(&b->done, 1, FALSE);
+    }
+}
+
+int host_usb_control(int id, u8 type, u8 req, u16 value, u16 index, u16 length, void *data)
+{
+    control_lock();
+    struct Bulk *b = bulk_of(id);  // remove_device takes the lock too: the device stays for this request
+    int result = b ? control(b->device, device_index(b->device), type, req, value, index, length, data) : USBPAD_USB_GONE;
+    if (b && result >= 0 && type == 0x02 && req == 1 && value == 0) {  // CLEAR_FEATURE(ENDPOINT_HALT): it starts at DATA0 again
+        int n = (int)(b - bulks);
+        BulkPipe *p = index & 0x80 ? &memory->bulk_in[n] : &memory->bulk_out[n];
+        KIRQL irql = KeRaiseIrqlToDpcLevel();
+        if (bulk_idle(p)) p->ed.head &= ~HEAD_TOGGLE;
+        KfLowerIrql(irql);
+    }
+    control_unlock();
+    return result < 0 && result != USBPAD_USB_GONE ? USBPAD_USB_ERROR : result;
+}
+
+bool host_usb_class(const USBPAD_CLASS *driver)
+{
+    if (class_driver) return false;
+    class_driver = driver;
+    return true;
+}
+
+// Devices the class driver has not seen yet (it may come later than they). From host_thread.
+static void offer_devices(void)
+{
+    static int last_id;
+    const USBPAD_CLASS *driver = class_driver;
+    if (!driver) return;
+    for (int i = 0; i < MAX_DEVICES; i++) {
+        Device *d = &devices[i];
+        if (!d->used || !d->bulk_in || !d->bulk_out || d->offered) continue;
+        int n = 0;
+        while (n < BULK_DEVICES && bulks[n].id) n++;
+        if (n == BULK_DEVICES) return;
+        d->offered = true;
+        struct Bulk *b = &bulks[n];
+        KIRQL irql = KeRaiseIrqlToDpcLevel();
+        bulk_pipe_init(&memory->bulk_in[n], ed_flags(d->address, d->bulk_in & 0xF, d->bulk_in_size, false) | 2u << 11);
+        bulk_pipe_init(&memory->bulk_out[n], ed_flags(d->address, d->bulk_out & 0xF, d->bulk_out_size, false) | 1u << 11);
+        KeInitializeEvent(&b->done, NotificationEvent, FALSE);
+        b->running = false;
+        b->device = d;
+        b->id = ++last_id;
+        KfLowerIrql(irql);
+        USBPAD_USB usb = { b->id, d->vendor, d->product, d->klass, d->subclass, d->protocol, d->interface,
+                            d->bulk_in, d->bulk_out, (u8)(FRONT(d->root_port) + 1) };
+        if (driver->attach(&usb)) continue;
+        irql = KeRaiseIrqlToDpcLevel();
+        b->id = 0;
+        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_in[n]);
+        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_out[n]);
+        KfLowerIrql(irql);
+        sleep_ms(2);
+    }
+}
+
+// remove_device's part: ends what runs. DISPATCH_LEVEL; returns the id, 0 if the class driver did not have it.
+static int bulk_remove(Device *d)
+{
+    for (int i = 0; i < BULK_DEVICES; i++) {
+        struct Bulk *b = &bulks[i];
+        if (!b->id || b->device != d) continue;
+        int id = b->id;
+        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_in[i]);
+        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_out[i]);
+        b->id = 0;
+        b->running = false;
+        KeSetEvent(&b->done, 1, FALSE);
+        return id;
+    }
+    return 0;
 }
 
 // --- pads -------------------------------------------------------------------
@@ -670,6 +912,7 @@ void host_poll(void)
 {
     if (!memory) return;
     REG(HC_STATUS) = 0x02;  // WritebackDoneHead: let the done queue go on (the EDs say what is done)
+    bulk_poll();
     bool title = vohci_title_interrupt != NULL;
     for (int i = 0; i < MAX_DEVICES; i++) {
         Device *d = &devices[i];
@@ -776,7 +1019,9 @@ static Device *new_device(void)
 static void remove_device(Device *d)
 {
     int i = device_index(d);
+    control_lock();
     KIRQL irql = KeRaiseIrqlToDpcLevel();
+    int bulk = bulk_remove(d);
     if (d->in_running) {
         unlink_from(&memory->interrupt_anchor, &memory->in[i]);
         if (d->out_endpoint) unlink_from(&memory->interrupt_anchor, &memory->out[i]);
@@ -791,7 +1036,9 @@ static void remove_device(Device *d)
         d->audio_on = false;
     }
     KfLowerIrql(irql);
+    control_unlock();
     sleep_ms(2);  // the controller may still hold the EDs for this frame
+    if (bulk) class_driver->detach(bulk);
     if (d->audio) {
         MmFreeContiguousMemory(d->audio);
         d->audio = NULL;
@@ -854,7 +1101,8 @@ static int configure(Device *d, const u8 *device)
             break;
         }
     }
-    // and its interrupt endpoints
+    d->klass = klass, d->subclass = subclass, d->protocol = protocol, d->interface = interface;
+    // and its interrupt endpoints, and the bulk ones
     bool inside = false;
     for (u32 at = 0; at + 2 <= total && config[at] >= 2; at += config[at]) {
         const u8 *x = config + at;
@@ -868,11 +1116,20 @@ static int configure(Device *d, const u8 *device)
             } else if (!d->out_endpoint) {
                 d->out_endpoint = x[2], d->out_size = (u8)size;
             }
+        } else if (x[1] == 5 && inside && (x[3] & 3) == 2) {
+            u16 size = x[4] | x[5] << 8;
+            if (size != 8 && size != 16 && size != 32 && size != 64) continue;
+            if (x[2] & 0x80) {
+                if (!d->bulk_in) d->bulk_in = x[2], d->bulk_in_size = size;
+            } else if (!d->bulk_out) {
+                d->bulk_out = x[2], d->bulk_out_size = size;
+            }
         }
     }
     if (request(d, 0x00, 9, config[5], 0, 0, NULL) < 0) return PAD_NONE;  // SET_CONFIGURATION
     if (device[4] == 9 || klass == 9) return PAD_HUB;
     int kind = pad_kind(vendor, product, klass, subclass, protocol);
+    if (kind != PAD_NONE || d->low_speed) d->bulk_in = d->bulk_out = 0;
     note("device %04x:%04x on front port %u hub %u.%u, class %02x/%02x/%02x: %s", (ULONG)vendor, (ULONG)product,
          (ULONG)FRONT(d->root_port) + 1, (ULONG)d->hub, (ULONG)d->hub_port, (ULONG)klass,
          (ULONG)subclass, (ULONG)protocol, pad_name(kind));
@@ -1083,6 +1340,16 @@ static volatile bool settled;
 bool host_settled(void) { return settled; }
 bool host_plugged(int player) { return REG(HC_PORT(player)) & PORT_CCS; }
 
+// For a class driver: the bus before the title starts it (host_thread).
+static volatile bool early, bus_seen;
+static volatile u8 drive_ports = 0xF;  // by root port
+
+bool host_usb_start(void)
+{
+    early = true;
+    return bus_seen;
+}
+
 VOID NTAPI host_thread(PVOID context)
 {
     (void)context;
@@ -1090,13 +1357,30 @@ VOID NTAPI host_thread(PVOID context)
     // its own driver would start too: a Hunter (ffff:ffff) set up while the
     // XBE was still loading dropped off its port, the hard disk stopped
     // answering with it, and the title failed with error 08.
-    while (!vohci_title_interrupt) sleep_ms(50);
+    // Unless a drive is wanted before that (an XBE starting from it): then
+    // its port alone, if it had one in the last title, else all of them.
+    while (!vohci_title_interrupt && !early) sleep_ms(20);
+    if (!vohci_title_interrupt) {
+        note("bus started early for a drive, ports %x", (ULONG)drive_ports);
+        while (!vohci_title_interrupt) {
+            for (u8 p = 0; p < PLAYERS; p++)
+                if (drive_ports >> p & 1) check_root(p);
+            for (int i = 0; i < MAX_DEVICES; i++)
+                if (devices[i].used && devices[i].kind == PAD_HUB) check_hub(&devices[i]);
+            offer_devices();
+            if (drive_ports == 0xF || bulks[0].id) bus_seen = true;
+            else drive_ports = 0xF;  // it is not where it was
+            sleep_ms(20);
+        }
+    }
     note("title started USB: looking for pads");
     for (u32 round = 0;; round++) {
         for (u8 p = 0; p < PLAYERS; p++) check_root(p);
         for (int i = 0; i < MAX_DEVICES; i++)
             if (devices[i].used && devices[i].kind == PAD_HUB) check_hub(&devices[i]);
         settled = true;  // the Bluetooth pads may take what is left
+        offer_devices();
+        bus_seen = true;
         if (log_counts && round % 200 == 199) note_status();
         btpad_note();
         tab_save();
@@ -1123,6 +1407,8 @@ VOID NTAPI host_thread(PVOID context)
  * (MmPersistContiguousMemory); host_start takes over from it without a
  * reset and frees it. */
 #define KEEP_MAGIC 0x6B656570u  // 'keep', at word 64 of the kept page (past the HCCA's own 0x80..0x87)
+#define KEEP_DRIVES 65          // word: the root ports with a drive (host_thread looks there first)
+#define KEEP_ADDRESS 66         // word: the next device address: the devices not reset yet still have their old ones
 
 static u32 *kept_page(void)
 {
@@ -1149,7 +1435,9 @@ int host_start(void)
         if (REG(HC_COMMAND) & 1) return 2;
     }
 
+    KeInitializeEvent(&control_free, SynchronizationEvent, TRUE);
     pipe_init(&memory->control_anchor, ED_SKIP);
+    pipe_init(&memory->bulk_anchor, ED_SKIP);
     pipe_init(&memory->interrupt_anchor, ED_SKIP);
     pipe_init(&memory->iso_anchor, ED_SKIP | ED_ISO_FORMAT);
     memory->interrupt_anchor.ed.next = physical(&memory->iso_anchor.ed);
@@ -1158,12 +1446,12 @@ int host_start(void)
     REG(HC_HCCA) = physical(memory->hcca);
     REG(HC_CONTROL_HEAD) = physical(&memory->control_anchor.ed);
     REG(HC_CONTROL_CURRENT) = 0;
-    REG(HC_BULK_HEAD) = 0;
+    REG(HC_BULK_HEAD) = physical(&memory->bulk_anchor.ed);
     REG(HC_BULK_CURRENT) = 0;
     REG(HC_FM_INTERVAL) = 0x2EDF | 0x2778u << 16 | 0x80000000u;
     REG(HC_PERIODIC_START) = 0x2A2F;
     REG(HC_STATUS) = 0xFFFFFFFFu;
-    REG(HC_CONTROL) = 0x80 | 0x10 | 0x08 | 0x04 | 3;  // operational, control, isochronous and periodic lists, 4:1
+    REG(HC_CONTROL) = 0x80 | 0x20 | 0x10 | 0x08 | 0x04 | 3;  // operational, bulk, control, isochronous and periodic lists, 4:1
     REG(HC_RH_A) = 0x1200;                      // no power switching, no over-current (as the XDK)
     REG(HC_RH_B) = 0;
     REG(HC_RH_STATUS) = 0x10000;               // power on
@@ -1173,6 +1461,8 @@ int host_start(void)
     }
     if (kept) {
         KeStallExecutionProcessor(2000);  // the controller has moved to the new HCCA
+        if (kept[KEEP_DRIVES] & 0xF) drive_ports = kept[KEEP_DRIVES] & 0xF;
+        if (kept[KEEP_ADDRESS] >= 1 && kept[KEEP_ADDRESS] <= 127) next_address = (u8)kept[KEEP_ADDRESS];
         kept[64] = 0;
         MmPersistContiguousMemory(kept, 4096, FALSE);
         MmFreeContiguousMemory(kept);
@@ -1189,6 +1479,9 @@ void host_stop(void)
     if (page) {
         for (int i = 0; i < 1024; i++) page[i] = 0;
         page[64] = KEEP_MAGIC;
+        for (int i = 0; i < BULK_DEVICES; i++)
+            if (bulks[i].id) page[KEEP_DRIVES] |= 1u << bulks[i].device->root_port;
+        page[KEEP_ADDRESS] = next_address;
         MmPersistContiguousMemory(page, 4096, TRUE);
         REG(HC_CONTROL) = 0x80 | 3;  // operational, no lists: frames only
         KeStallExecutionProcessor(2000);  // the frame under way has left our lists

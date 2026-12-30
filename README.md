@@ -39,6 +39,8 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 | Plugin | What it does |
 |---|---|
 | [`netiso`](#netiso) | Mounts disc images over the network |
+| [`usbdrive`](#usbdrive) | USB sticks as one more drive: games, homebrew, copying files (in testing) |
+| [`fatfsd`](#fatfsd) | FAT32 and exFAT, on USB sticks and on the internal disk (in testing) |
 | [`overlay`](#overlay) | A menu in the dashboard's look, over any game |
 | [`usbpad`](#usbpad) | Xbox 360, Xbox One / Series and PlayStation controllers |
 | [`voicepad`](#voicepad) | Voice chat through those controllers (in testing) |
@@ -110,6 +112,55 @@ box on the same network as the Xbox.
 - The overlay's NETWORK tab (with the overlay plugin): the same list over the
   dashboard or a running game. X pins a game to the top, the last three started
   come next, left/right jump by first letter.
+
+### usbdrive
+
+[`usbdrive`](plugins/usbdrive) shows a USB stick as one more hard disk partition,
+so dashboards and games use it like any other drive. XBEs and disc images start
+from it. Needs `usbpad`, and `fatfsd` for sticks formatted on a PC.
+
+- **To use it,** plug the stick in with a USB-to-Xbox port adapter. It gets the
+  first free letter from F: on; `USBDRIVE_LETTER` picks another one.
+- **UIX Lite** looks for drives only once. With the stick in, choose
+  General Settings > **Rescan Partitions** in its configuration. It knows F: and G:
+  only: when the hard disk has both, UIX does not show the stick.
+- **It is slow:** about 1 MB/s, all that the Xbox's USB 1.1 can do. Games load
+  much longer than from the hard disk.
+- **Copying in UIX looks like a freeze.** There is no progress bar and the menu
+  stands still until the copy is done: about 3 minutes for 133 MB.
+- **USB hard disks** are untested. They need their own power supply: the
+  controller port is not made for what they draw.
+
+> **Warning: do not use a dashboard's Format while a stick is plugged in.** What it
+> does to the stick is untested.
+
+<details>
+<summary>What was tested</summary>
+
+- On hardware (128 MB, UIX Lite 0.6, exFAT sticks of 8 and 64 GB): netbrowse,
+  GTA San Andreas as extracted files, Batman Begins as a CCI, and copying files
+  to the stick, read back the same.
+- In xemu: FATX, FAT32 and exFAT sticks, and pulling the stick out while it is
+  read.
+- `USBDRIVE_LOG = True` writes the stick's name and speed to
+  `E:\Cerbios\usbdrive.log`.
+
+</details>
+
+### fatfsd
+
+[`fatfsd`](plugins/fatfsd) adds FAT32 and exFAT to the Xbox, which knows only its
+own FATX. With it a stick formatted on a PC works in the Xbox, for reading and
+writing.
+
+- Use **exFAT**. FAT32 works too, but holds no file over 4 GB.
+- It works for the hard disk's F: and G: too, if they are formatted that way
+  (tested in xemu only). There is no tool here that does the formatting.
+- Names may be longer than FATX's 42 characters.
+- FATX drives stay with Cerbios' own code.
+- NTFS and ext4 are not supported.
+- The FAT code is [FatFs](http://elm-chan.org/fsw/ff/) by ChaN, a git submodule:
+  run `git submodule update --init` once before building.
 
 ### overlay
 

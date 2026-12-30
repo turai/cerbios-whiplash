@@ -9,7 +9,7 @@
 #include <xboxkrnl/xboxkrnl.h>
 
 #define USBPAD_DEVICE "\\Device\\UsbPad"
-#define USBPAD_VERSION 5
+#define USBPAD_VERSION 6
 #define USBPAD_PLAYERS 4
 
 // Byte 2 of a gamepad report (the digital buttons).
@@ -84,6 +84,41 @@ typedef struct USBPAD_ADDON {
     void (*hold)(int player, unsigned long row);
 } USBPAD_ADDON;
 
+/* Version 6: a class driver (usbdrive): USB devices that are no controllers and
+ * have a bulk endpoint each way are offered to it.
+ *   attach: a device was found; true: the driver takes it.
+ *   detach: it is gone. Transfers that were running have ended.
+ * Both from usbpad's thread, passive level: hand the work to a thread of your own. */
+typedef struct USBPAD_USB {
+    int id;  // for the calls below; a device plugged in again gets another
+    unsigned short vendor, product;
+    unsigned char klass, subclass, protocol, interface;
+    unsigned char bulk_in, bulk_out;  // the endpoints' addresses
+    unsigned char front;  // the front port, 1-4
+} USBPAD_USB;
+
+typedef struct USBPAD_CLASS {
+    bool (*attach)(const USBPAD_USB *device);
+    void (*detach)(int id);
+} USBPAD_CLASS;
+
+/* One piece of a bulk transfer. data must be in memory from
+ * MmAllocateContiguousMemory. moved: how much of it went. */
+typedef struct USBPAD_BULK {
+    void *data;
+    unsigned long length, moved;
+    bool in;  // from the device
+} USBPAD_BULK;
+
+enum {
+    USBPAD_USB_OK = 0,
+    USBPAD_USB_STALL = -1,    // the device refused: clear the endpoint's halt before the next one
+    USBPAD_USB_SHORT = -2,    // less came than asked for, before the last piece from the device
+    USBPAD_USB_ERROR = -3,
+    USBPAD_USB_TIMEOUT = -4,
+    USBPAD_USB_GONE = -5,
+};
+
 typedef struct USBPAD {
     unsigned long version;  // USBPAD_VERSION
     const volatile USBPAD_PAD *pads;  // [USBPAD_PLAYERS], by player
@@ -113,6 +148,22 @@ typedef struct USBPAD {
     /* Shakes player's pad count times, shortly, over whatever rumble the title
      * asks for, which comes back after. Any level. */
     void (*pulse)(int player, int count);
+    // version 6; all at passive level, from any thread
+    /* Sets the class driver, for as long as the title runs (kept by pointer);
+     * false if there is one already. */
+    bool (*usb_class)(const USBPAD_CLASS *driver);
+    /* Starts the bus without waiting for the title to start USB (something is
+     * to be read from a drive before that). true: whatever was plugged in at
+     * the start has been offered by now. */
+    bool (*usb_start)(void);
+    /* A control request; index is the interface or endpoint. Returns the
+     * bytes moved, or one of USBPAD_USB_*. */
+    int (*usb_control)(int id, unsigned char type, unsigned char request, unsigned short value, unsigned short index,
+                       unsigned short length, void *data);
+    /* Runs all pieces in one go: those to the device in their order, those from
+     * it in theirs, both directions at the same time (a command and its data
+     * need no round trip each). At most 64 KB. USBPAD_USB_*. */
+    int (*usb_bulk)(int id, USBPAD_BULK *pieces, int count, unsigned long timeout_ms);
 } USBPAD;
 
 static inline const USBPAD *usbpad_find(void)

@@ -1,0 +1,6 @@
+# FatFs from the submodule (fatfs/: R0.16 and the author's patches, unchanged), by way of build/fatfs (prepare.sh).
+# Its author has no git repository: https://github.com/abbrev/fatfs has his releases and patches as commits.
+# Line 1: flags; then the sources, relative to this directory (plugins/build.sh).
+-Os -w -Ifatfsd/config
+../build/fatfs/ff.c
+../build/fatfs/ffunicode.c

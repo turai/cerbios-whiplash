@@ -152,7 +152,8 @@ static void mute_light(int player, bool on)
 }
 
 static const USBPAD table = { USBPAD_VERSION, (const volatile USBPAD_PAD *)pads, hold, mute,
-                              set_voice, communicator, mute_light, tab_voice_level, set_addon, pulse };
+                              set_voice, communicator, mute_light, tab_voice_level, set_addon, pulse,
+                              host_usb_class, host_usb_start, host_usb_control, host_usb_bulk };
 static DRIVER_OBJECT driver;
 #define FILE_DEVICE_UNKNOWN_ 0x22
 #define DO_DEVICE_INITIALIZING_ 0x10

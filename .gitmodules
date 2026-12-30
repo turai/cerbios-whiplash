@@ -1,3 +1,6 @@
 [submodule "plugins/voicepad/opus"]
 	path = plugins/voicepad/opus
 	url = https://github.com/xiph/opus.git
+[submodule "plugins/fatfsd/fatfs"]
+	path = plugins/fatfsd/fatfs
+	url = https://github.com/abbrev/fatfs.git

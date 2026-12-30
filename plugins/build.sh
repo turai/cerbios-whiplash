@@ -14,6 +14,7 @@ for d in */; do
   n=${d%/}; [ "$n" = build ] && continue
   objs=()
   extra=$(cat "$n/cflags" 2>/dev/null || true)  # optional per-plugin flags (overlay: -Os)
+  [ ! -e "$n/prepare.sh" ] || bash "$n/prepare.sh"  # optional: a submodule's sources that need something else beside them (fatfsd)
   for c in "$n"/*.c; do
     o=build/$n-$(basename "$c" .c).obj
     own=$(cat "${c%.c}.cflags" 2>/dev/null || true)  # optional per-file flags, after the plugin's
