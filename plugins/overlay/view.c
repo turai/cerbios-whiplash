@@ -1533,6 +1533,11 @@ View *view_open(const GPU *gpu, const Screen *screen)
     u32 t0 = KeTickCount, step[8], n = 0;  // where the time goes (logged)
     bool ok = make_background(v);
     step[n++] = KeTickCount;
+    if (v->failed) {  // refused: nothing more until the title has run (menu_run's caller)
+        note("gpu view: the first frame failed");
+        view_close(v);
+        return NULL;
+    }
 
     u32 size = screen->pitch * screen->height;
     unsigned long ours = 0;

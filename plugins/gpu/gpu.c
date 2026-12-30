@@ -78,6 +78,7 @@ static const u16 saved_registers[] = {
 #define NV097_SET_SURFACE_FORMAT 0x208  // then PITCH 0x20C, COLOR_OFFSET 0x210
 #define NV097_SET_COMBINER_ALPHA_ICW 0x260
 #define NV097_SET_COMBINER_SPECULAR_FOG_CW0 0x288  // then CW1
+#define NV097_SET_CONTROL0 0x290  // stencil writes 1, float depth 1 << 12, W buffer 1 << 16, texture perspective 1 << 20, YUV textures 1 << 28
 #define NV097_SET_FOG_ENABLE 0x2A4
 #define NV097_SET_ALPHA_TEST_ENABLE 0x300
 #define NV097_SET_BLEND_ENABLE 0x304
@@ -239,6 +240,9 @@ static bool masked;
 static u32 saved_intr_en;
 static u32 frame_errors;  // in this frame: then it is a failed one (EndFrame)
 static u32 bad_frames;    // since the title started
+/* The GPU refused a frame: no more until the title has run (Release). An overlay that drew
+ * on, tens of thousands of refused vertices, locked the console up (.29, 2026-12-30). */
+static bool refused;
 
 // What the GPU was in the middle of when a frame began, for the log: after an
 // opening whose frames fail, against one that worked.
@@ -532,7 +536,7 @@ static void bind_objects(void (*put)(u32), u32 all, u32 color, u32 zeta)
 
 static bool BeginFrame(const GPU_SURFACE *surface)
 {
-    if (in_frame || !memory_ready()) return false;
+    if (in_frame || refused || !memory_ready()) return false;
     if (!(REG(CACHE1_PUSH1) & 0x100)) {
         note("the channel is not in DMA mode");
         return false;
@@ -693,6 +697,7 @@ static bool EndFrame(void)
     restore_registers();
     if (wide && !stay_wide) widen_end();
     ctx_restore();
+    refused = frame_errors != 0;
     if (frame_errors && bad_frames++ < 12) note_state("frame refused");  // it shows whatever its memory held
     if (frames++ < 3 || failed) note("frame %u: %u words, %u ms", frames, words_run, now_ms() - frame_start);
     return !failed && !frame_errors;
@@ -701,6 +706,7 @@ static bool EndFrame(void)
 static void Release(void)
 {
     first_frame = true;
+    refused = false;
     if (in_frame || !memory) return;
     finish();
     MmFreeContiguousMemory((PVOID)memory);
@@ -750,6 +756,9 @@ static void draw_setup(void)
     // 0x80040000). xemu ignores the range; the hardware probably reads the
     // fixed-function matrices from it.
     method1(NV097_SET_TRANSFORM_EXECUTION_MODE, 1 << 2);
+    // As D3D has it without D3DRS_YUVENABLE. A title has that on for a video, and with it
+    // the GPU refuses to draw with any other texture (nsource 800: Halo 2's first video).
+    method1(NV097_SET_CONTROL0, 0x100001);
     method1(NV097_SET_SKIN_MODE, 0);
     method1(NV097_SET_LIGHTING_ENABLE, 0);
     method1(NV097_SET_LIGHT_TWO_SIDE_ENABLE, 0);
