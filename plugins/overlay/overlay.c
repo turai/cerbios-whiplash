@@ -1,7 +1,8 @@
-// overlay: the in-game menu. Guide (a DualSense's PS button), or Back+White
-// held for a second, pauses the title and shows the menu over its picture
-// (menu.c; drawn by gpu.dll in view.c, else painted by the CPU); B resumes
-// the title. Other plugins add items and tabs through \Device\Overlay (api.h).
+// overlay: the in-game menu. Guide (a DualSense's PS button; when it is let go,
+// and not with Start), or Back+White held for a second, pauses the title and shows
+// the menu over its picture (menu.c; drawn by gpu.dll in view.c, else painted by
+// the CPU); B resumes the title. Other plugins add items and tabs through
+// \Device\Overlay (api.h).
 #include "overlay.h"
 #include "../plugin.h"
 #include "../titlehook.h"
@@ -268,22 +269,18 @@ static VOID NTAPI watch(PVOID context)
             note("usbpad found");
         }
         Buttons buttons = pad_buttons(usb);
-        if (!buttons.open) bake();
+        bool open = guide_tapped(usb, false);
+        if (!buttons.open && !open) bake();
         // A held combo can flicker (xemu's Hunter mapping drops White every
         // other report): only a gap longer than GAP_POLLS starts over.
-        if (!buttons.open) {
-            if (++gap > GAP_POLLS) held = 0, armed = true;
-            else if (held) held++;  // the second keeps running through a flicker
-            continue;
-        }
-        gap = 0;
-        bool guide = false;
-        for (int p = 0; p < USBPAD_PLAYERS; p++) guide |= usb->pads[p].guide;
-        if (armed && (guide || ++held >= HOLD_POLLS)) {
-            armed = false;
-            held = 0;
-            open_menu();
-        }
+        if (buttons.combo) gap = 0, open |= armed && ++held >= HOLD_POLLS;
+        else if (++gap > GAP_POLLS) held = 0, armed = true;
+        else if (held) held++;  // the second keeps running through a flicker
+        if (!open) continue;
+        armed = false;
+        held = 0;
+        open_menu();
+        guide_tapped(usb, true);
     }
 }
 

@@ -93,9 +93,10 @@ void font_cache(Font *font);  // keep glyphs in memory from now on (for drawing 
 
 // menu.c
 typedef struct Buttons {
-    bool open, up, down, left, right, a, b, x, black, lt, rt, any;
+    bool combo, open, up, down, left, right, a, b, x, black, lt, rt, any;  // combo: Back + White; open: that or Guide
 } Buttons;
 Buttons pad_buttons(const USBPAD *usb);
+bool guide_tapped(const USBPAD *usb, bool forget);
 bool overlay_add(const OVERLAY_ITEM *item);  // the add of \Device\Overlay
 bool overlay_add_tab(const OVERLAY_TAB *tab);
 bool overlay_add_icon(const OVERLAY_ICON *icon);

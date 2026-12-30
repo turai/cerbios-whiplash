@@ -69,7 +69,8 @@ Buttons pad_buttons(const USBPAD *usb)
         }
         u8 digital = pad->report[2];
         bool white = pad->report[PAD_WHITE] > 0x40;
-        b.open |= pad->guide || ((digital & PAD_BACK) && white);
+        b.combo |= (digital & PAD_BACK) && white;
+        b.open |= pad->guide || b.combo;
         b.up |= (digital & PAD_UP) != 0;
         b.down |= (digital & PAD_DOWN) != 0;
         b.left |= (digital & PAD_LEFT) != 0;
@@ -84,6 +85,28 @@ Buttons pad_buttons(const USBPAD *usb)
                  pad->report[PAD_Y] > 0x40;
     }
     return b;
+}
+
+/* Whether a Guide button was let go since the last look. Not when it goes down:
+ * Guide + Start turns a Bluetooth controller off, and the menu that opened then
+ * had nobody left to close it. So a press with Start in it does not count, nor one
+ * that ends because the controller is gone. forget: what is held now does not count. */
+bool guide_tapped(const USBPAD *usb, bool forget)
+{
+    enum { UP, DOWN, SPENT };
+    static u8 state[USBPAD_PLAYERS];
+    bool tapped = false;
+    for (int p = 0; p < USBPAD_PLAYERS; p++) {
+        const volatile USBPAD_PAD *pad = &usb->pads[p];
+        if (pad->guide) {
+            if (forget || !pad->present || pad->report[2] & PAD_START) state[p] = SPENT;
+            else if (state[p] == UP) state[p] = DOWN;
+        } else {
+            tapped |= state[p] == DOWN && pad->present && !forget;
+            state[p] = UP;
+        }
+    }
+    return tapped;
 }
 
 // --- text helpers ---------------------------------------------------------------
@@ -1572,8 +1595,8 @@ bool menu_run(const USBPAD *usb, const Screen *screen, bool may_give_up)
         bool header = false, list = false;
         // The buttons that opened the menu close it, from any folder; let go
         // for a while first (a held combo can flicker, overlay.c).
-        bool leave = close_asked || (b.open && now_ms() - open_seen > OPEN_GAP_MS);
-        if (b.open) open_seen = now_ms();
+        bool leave = close_asked || guide_tapped(usb, false) || (b.combo && now_ms() - open_seen > OPEN_GAP_MS);
+        if (b.combo) open_seen = now_ms();
         if (!leave && b.b && !last.b && !closing && fonts && rolling(m) && browse_back(rolling(m))) {
             if (browse_cursor(rolling(m)) != m->row) enter_list(m);
             list = true;
