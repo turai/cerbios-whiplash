@@ -3,9 +3,9 @@
 #include <xboxkrnl/xboxkrnl.h>
 #include <stdbool.h>
 #include "encode.h"
+#include "../note.h"
 
 // xdi.c
-void note(const char *text, ...);  // overlay/log.c: a line to E:\Cerbios\xdi.log
 u32 now_ms(void);
 void sleep_ms(u32 ms);
 void send_packet(const void *packet, u32 bytes);  // to the viewer

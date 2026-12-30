@@ -14,14 +14,12 @@
 #include <xboxkrnl/xboxkrnl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "../note.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int16_t s16;
-
-// log.c: a line to E:\Cerbios\voicepad.log (and DbgPrint). %s %u %x, width digits.
-void note(const char *text, ...);
 
 /* codec.c: Opus packets of CELT frames, 48 kHz, 10 ms (480 samples).
  * Both in memory of their own; passive level, from one thread at a time

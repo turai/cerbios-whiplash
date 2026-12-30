@@ -134,8 +134,12 @@ Some plugins do nothing until they are turned on there (`fanquiet`:
 `OCFANBOOST = false`, `voicepad`: `VOICEPAD = True`). The README of the
 project lists every plugin's settings.
 
-When you update, replace all the plugins you use at once: the network ones and
-`usbpad` do not work with each other's older versions.
+When you update:
+
+- Replace all the plugins you use at once: the network ones and `usbpad` do not
+  work with each other's older versions.
+- Make and flash the new BIOS as well (steps 1 and 2, from your **original**
+  Cerbios image). With an older one the plugins work, but most write no log.
 
 ### Bluetooth controllers
 

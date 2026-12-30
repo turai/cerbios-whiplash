@@ -514,6 +514,7 @@ static u32 percent(const char *ini, const char *key, int front, u32 fallback, u3
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     char *ini = ini_load();
     bool on = ini_bool(ini, "VOICEPAD", false);
     padmic = ini_bool(ini, "VOICEPAD_PADMIC", false);

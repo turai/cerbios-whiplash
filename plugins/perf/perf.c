@@ -380,6 +380,7 @@ static void network_start(void)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     u32 self, pointer;
     __asm__ volatile("movl %%fs:0x1C, %0\n movl %%fs:0x20, %1" : "=r"(self), "=r"(pointer));
     if (pointer != self + 0x28) return STATUS_UNSUCCESSFUL;  // not the KPCR layout this knows

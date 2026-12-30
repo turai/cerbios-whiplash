@@ -14,6 +14,7 @@
  * gate); host.c's lists at DISPATCH_LEVEL. */
 #include <xboxkrnl/xboxkrnl.h>
 #include "../mmiotrap.h"
+#include "../note.h"
 
 #define USB0 0xFED00000u
 #define USB0_ALIAS 0xFED01000u
@@ -40,7 +41,6 @@ extern Pad pads[PLAYERS];
  * hold/mute and an add-on's changes) into report (if not NULL); returns its serial, which
  * changes whenever that report does. Interrupts off. */
 u32 title_report(int player, u8 *report);
-void note(const char *text, ...);  // a line to E:\Cerbios\usbpad.log (and DbgPrint)
 void title_rumble(int player, const u8 *data);  // the title's output report (6 bytes) for the pad. Interrupts off
 void pad_attach(int player);
 void pad_detach(int player);

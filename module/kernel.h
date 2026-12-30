@@ -35,12 +35,16 @@ typedef struct { NTSTATUS Status; u32 Information; } IO_STATUS_BLOCK;
 #define GENERIC_WRITE 0x40000000
 #define DELETE 0x00010000
 #define FILE_LIST_DIRECTORY 1
+#define FILE_APPEND_DATA 4
+#define FILE_READ_ATTRIBUTES 0x80
 #define FILE_SHARE_READ 1
+#define FILE_SHARE_ALL 3  // read and write
 #define FILE_DIRECTORY_FILE 0x01
 #define FILE_SYNCHRONOUS_IO_NONALERT 0x20
 #define FILE_NON_DIRECTORY_FILE 0x40
 #define FILE_DELETE_ON_CLOSE 0x1000
 #define FILE_OPEN 1
+#define FILE_OPEN_IF 3
 #define FILE_OVERWRITE_IF 5
 #define FILE_ATTRIBUTE_DIRECTORY 0x10
 #define PAGE_READWRITE 0x04
@@ -53,6 +57,7 @@ KERNEL_FUNCTION(17,  void,     ExFreePool, (void *memory))
 KERNEL_FUNCTION(45,  NTSTATUS, HalReadSMBusValue, (u8 address, u8 command, u8 word, u32 *value))
 KERNEL_FUNCTION(50,  NTSTATUS, HalWriteSMBusValue, (u8 address, u8 command, u8 word, u32 value))
 KERNEL_FUNCTION(99,  NTSTATUS, KeDelayExecutionThread, (u8 mode, u8 alertable, s64 *interval))
+KERNEL_FUNCTION(103, u8,       KeGetCurrentIrql, (void))
 KERNEL_FUNCTION(104, void *,   KeGetCurrentThread, (void))
 KERNEL_FUNCTION(148, s32,      KeSetPriorityThread, (void *thread, s32 priority))
 KERNEL_FUNCTION(151, void,     KeStallExecutionProcessor, (u32 microseconds))
@@ -72,6 +77,7 @@ KERNEL_FUNCTION(202, NTSTATUS, NtOpenFile, (HANDLE *handle, u32 access, OBJECT_A
 KERNEL_FUNCTION(207, NTSTATUS, NtQueryDirectoryFile, (HANDLE handle, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *io,
                                                       void *info, u32 length, u32 info_class, ANSI_STRING *mask, u8 restart))
 KERNEL_FUNCTION(211, NTSTATUS, NtQueryInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *info, u32 length, u32 info_class))
+KERNEL_FUNCTION(226, NTSTATUS, NtSetInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, const void *info, u32 length, u32 info_class))
 KERNEL_FUNCTION(236, NTSTATUS, NtWriteFile, (HANDLE handle, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *io,
                                              const void *buffer, u32 length, s64 *offset))
 KERNEL_FUNCTION(219, NTSTATUS, NtReadFile, (HANDLE handle, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *io,

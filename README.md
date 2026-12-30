@@ -56,7 +56,10 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 
 - **Settings** go in `E:\Cerbios\Plugins\plugins.ini`.
 - **Logs** go to `E:\Cerbios\`. Logging is always on while the plugins are
-  being tested: the loader and most plugins write one on every boot.
+  being tested: the loader and most plugins write one on every boot. A log
+  longer than 64 KB becomes `<name>-old.log` at the next start.
+- **Update the BIOS along with the plugins:** the code that writes the logs is
+  in the loader. With an older BIOS the plugins work, but most write no log.
 - **More details**, such as the plugin ABI and recovery, are in
   [docs/plugins.md](docs/plugins.md).
 

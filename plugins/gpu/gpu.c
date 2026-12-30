@@ -1214,6 +1214,7 @@ static bool publish(void)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     if (!publish()) {
         note("IoCreateDevice failed");
         return STATUS_UNSUCCESSFUL;

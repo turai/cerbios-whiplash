@@ -814,18 +814,19 @@ static bool known_build(void)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     snapshot_restore();
     if (!known_build()) {
-        note("netiso at %08x: unknown Cerbios build, not loading", (ULONG)info->base);
+        note("at %08x: unknown Cerbios build, not loading", (ULONG)info->base);
         return STATUS_UNSUCCESSFUL;
     }
     if (netcore_attach()) {
-        note("netiso at %08x: netcore.dll is not loaded or older than this netiso.dll (it must sort before netiso.dll), not loading", (ULONG)info->base);
+        note("at %08x: netcore.dll is not loaded or older than this netiso.dll (it must sort before netiso.dll), not loading", (ULONG)info->base);
         return STATUS_UNSUCCESSFUL;
     }
     nic_claim_udp(AOE_PORT);
     if (read_server()) server.port = AOE_PORT;
-    note("netiso at %08x, Cerbios %s", (ULONG)info->base, cerbios_build()->version);
+    note("at %08x, Cerbios %s", (ULONG)info->base, cerbios_build()->version);
     if (!nic_stats.interrupt_hooked) note("KeConnectInterrupt is not the known build; titles keep their NIC interrupt");
 #if READ_TRACE
     void *trace_address = &trace;

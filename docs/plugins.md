@@ -59,6 +59,12 @@ lines the sources, relative to the plugin's directory.
   (CR0.WP and interrupts handled). `info->kexport(ord)` resolves kernel
   exports, including ones `libkernel.lib` does not declare.
 - Long-running work goes in a system thread (`PsCreateSystemThreadEx`).
+- A log: include `plugins/note.h`, call `note_open(info, false)` first in
+  `PluginEntry`, then `note("text %s %u %08x", ...)` writes a line to
+  `E:\Cerbios\<the DLL's name>.log` and to DbgPrint. The code is in the loader,
+  once for all plugins. With a loader from before 2026-12-30 `note()` does
+  nothing. A log longer than 64 KB becomes `<name>-old.log` at the next title
+  start.
 - Code that must run once the XBE is loaded (before its entry point) uses
   `plugins/titlehook.h`: `titlehook_install(info, callback)`. Any number of
   plugins share Cerbios' title-start site (`title_patch_site`): the first
@@ -91,6 +97,20 @@ the address first.
 
 An earlier version hooked the disk driver init (3.0.0 `0x80059746`); files are
 not reachable there yet, and on quick reboots the file access hung the console.
+
+### The plugins' memory
+
+The plugins' images lie back to back, not a page each, in one row of pages at
+the top of the free contiguous memory. The loader reads all files first, so it
+knows how much they need, takes the row, and takes it again page by page: a
+plugin whose entry fails gives its part to the next one, and the pages left
+over at the end are freed. The PE headers and the relocation table get no
+memory: `info->base` is where the file's address 0 would be, and nothing of the
+plugin is there. Compared with a page-aligned allocation for each plugin, this,
+the shared log and the smaller loader save 96 KB with 16 plugins (measured in
+xemu).
+
+The loader itself takes two pages for the time the title runs.
 
 ### Contiguous memory above 64 MB
 
@@ -131,9 +151,9 @@ and CS stays flat. Nothing else looks the section up by name.
 
 `module/test/run.sh` runs the real loader (`loader.c`) under `qemu-i386`
 against a fake kernel export table at 0x80010000 and a host directory as E:.
-It covers load order, relocation, import resolution, a broken DLL, tray
-skip, the `.loading` flag, the contiguous memory limit and a missing plugin
-directory.
+It covers load order, relocation, import resolution, the plugins' places in
+memory, a log that is too long, a broken DLL, tray skip, the `.loading` flag,
+the contiguous memory limit and a missing plugin directory.
 
 ## Plugins in this repo
 

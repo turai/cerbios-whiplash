@@ -28,6 +28,7 @@
 // than FileDirectoryInformation (the disc's only).
 #include <xboxkrnl/xboxkrnl.h>
 #include "../plugin.h"
+#include "../note.h"
 #include "../cerbios.h"
 
 #define OVERLAY_ROOT "\\Device\\Harddisk0\\Partition1\\Cerbios\\titleoverlay\\"
@@ -99,7 +100,6 @@ static enum { UNKNOWN, ACTIVE, OFF } state;  // the title's overlay folder: not 
 static char root[64];                        // OVERLAY_ROOT + "XXXXXXXX\"
 static ULONG root_length;
 static LONG logged, logged_redirects;
-static bool log_fresh;  // a title with an overlay started: its first line starts the file afresh
 
 // names.txt in the title's folder: "disc path = HDD path" per line, both relative
 // to the disc's root and the title's folder, for disc names FATX cannot hold.
@@ -135,60 +135,6 @@ static ULONG lock(void)
 }
 
 static void unlock(ULONG flags) { __asm__ volatile("push %0; popf" ::"r"(flags) : "cc", "memory"); }
-
-/* ------------------------------------------------------------------ log */
-
-static void put(char *line, ULONG *used, ULONG capacity, char c)
-{
-    if (*used + 1 < capacity) line[(*used)++] = c;
-}
-
-// %s (C string), %S (ANSI_STRING *), %x (hex, 8 digits)
-static void note(const char *text, ...)
-{
-    char line[400];
-    ULONG used = 0;
-    __builtin_va_list args;
-    __builtin_va_start(args, text);
-    for (; *text; text++) {
-        if (*text != '%') {
-            put(line, &used, sizeof line, *text);
-            continue;
-        }
-        text++;
-        if (*text == 's') {
-            for (const char *s = __builtin_va_arg(args, const char *); s && *s; s++) put(line, &used, sizeof line, *s);
-        } else if (*text == 'S') {
-            const ANSI_STRING *s = __builtin_va_arg(args, const ANSI_STRING *);
-            for (ULONG i = 0; s && i < s->Length; i++) put(line, &used, sizeof line, s->Buffer[i]);
-        } else if (*text == 'x') {
-            ULONG v = __builtin_va_arg(args, ULONG);
-            for (int shift = 28; shift >= 0; shift -= 4) put(line, &used, sizeof line, "0123456789abcdef"[(v >> shift) & 15]);
-        }
-    }
-    __builtin_va_end(args);
-    put(line, &used, sizeof line, '\n');
-    line[used] = 0;
-    DbgPrint("titleoverlay: %s", line);
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-
-    ANSI_STRING name;
-    OBJECT_ATTRIBUTES attributes;
-    IO_STATUS_BLOCK io;
-    HANDLE file;
-    RtlInitAnsiString(&name, LOG_FILE);
-    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    // Straight to the kernel's IoCreateFile, not through the hook.
-    if (!NT_SUCCESS(original_create(&file, FILE_APPEND_DATA | SYNCHRONIZE, &attributes, &io, NULL,
-                                    FILE_ATTRIBUTE_NORMAL, 3 /* shared: two threads may log at once */, log_fresh ? FILE_OVERWRITE_IF_ : FILE_OPEN_IF_,
-                                    FILE_SYNCHRONOUS_IO_NONALERT_ | FILE_NON_DIRECTORY_FILE_, 0)))
-        return;
-    log_fresh = false;
-    LARGE_INTEGER end = { .QuadPart = -1 };  // append (a NULL offset writes at 0)
-    NtWriteFile(file, NULL, NULL, NULL, &io, line, used, &end);
-    NtFlushBuffersFile(file, &io);  // xemu gets killed: keep the size on disk
-    original_close(file);
-}
 
 /* ---------------------------------------------------------------- paths */
 
@@ -397,7 +343,7 @@ static void load_names(void)
         }
     }
     original_close(file);
-    note("names.txt: %x names", name_count);
+    note("names.txt: %u names", name_count);
 }
 
 // First open of the disc's default.xbe: find the title and its overlay folder.
@@ -420,13 +366,12 @@ static void choose_overlay(const ANSI_STRING *xbe)
         if (dirs) {
             for (ULONG i = 0; i < MAX_DIRS; i++) dirs[i].disc = NULL;
             state = ACTIVE;
-            log_fresh = true;  // the log is this title's (the dashboard's own disc checks don't wipe it)
         }
     }
     root[root_length++] = '\\';
     root[root_length] = 0;
     if (state == ACTIVE) {
-        note("title %x: %s", id, root);
+        note("title %08x: %s", id, root);
         load_names();
     }
 }
@@ -448,7 +393,7 @@ static void track(HANDLE disc, HANDLE overlay, const char *rest, ULONG length)
     unlock(flags);
     if (!dir) {
         original_close(overlay);
-        note("more than %x folders open: one lists the disc only", MAX_DIRS);
+        note("more than %u folders open: one lists the disc only", MAX_DIRS);
         return;
     }
     dir->overlay_phase = dir->overlay_started = dir->returned = dir->has_mask = false;
@@ -598,7 +543,7 @@ static NTSTATUS NTAPI hooked_create(PHANDLE handle, ACCESS_MASK access, POBJECT_
         HANDLE directory = attributes ? attributes->RootDirectory : NULL;
         if (state == ACTIVE && directory && directory != DOS_DEVICES && attributes->ObjectName &&
             InterlockedIncrement(&logged) <= LOG_OPENS)
-            note("relative to %x: %S", (ULONG)directory, attributes->ObjectName);
+            note("relative to %08x: %S", (ULONG)directory, attributes->ObjectName);
         return original_create(handle, access, attributes, io, allocation, file_attributes, share, disposition,
                                create_options, options);
     }
@@ -642,7 +587,7 @@ static NTSTATUS NTAPI hooked_create(PHANDLE handle, ACCESS_MASK access, POBJECT_
         }
     }
     if (InterlockedIncrement(&logged) <= LOG_OPENS)
-        note("%S %x%s", name, (ULONG)status, create_options & FILE_DIRECTORY_FILE_ ? " (folder)" : "");
+        note("%S %08x%s", name, (ULONG)status, create_options & FILE_DIRECTORY_FILE_ ? " (folder)" : "");
     return status;
 }
 
@@ -678,6 +623,7 @@ static VOID NTAPI on_shutdown(PHAL_SHUTDOWN_REGISTRATION registration)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     patch_kernel = info->patch_bytes;
 
     // All four or none.

@@ -1,8 +1,5 @@
 #pragma once
-/* One line to E:\Cerbios\netiso.log (kept across boots) and DbgPrint.
- * %s %u %x with optional zero-padded width (%08x). Lines logged above
- * PASSIVE_LEVEL go to DbgPrint only. */
-void note(const char *text, ...);
+#include "../note.h"
 
 /* The running title's stats: built with snapshot_begin/snapshot_line, written
  * by snapshot_save to E:\Cerbios\netiso-title.log (replacing the last one).

@@ -17,7 +17,7 @@ static const u8 stub[] = {
 _Static_assert(sizeof stub <= 0x100, "loader stub must fit the overlay slack");
 
 typedef struct {
-    Bytes flat;
+    Bytes flat;  // from the first section on: nobody needs the headers in memory
     u32 entry, relocations, relocations_size, base;
 } PeImage;
 
@@ -48,6 +48,7 @@ static bool load_pe(Bytes pe, PeImage *image)
     size_t headers = min_size(min_size(read32(p + optional + 60), size), pe.size);
     memcpy(image->flat.data, p, headers);
 
+    size_t first = size;
     for (size_t i = 0; i < sections; i++) {
         const u8 *section = p + optional + optional_size + i * 40;
         size_t address = read32(section + 12), raw = read32(section + 16), offset = read32(section + 20);
@@ -55,7 +56,23 @@ static bool load_pe(Bytes pe, PeImage *image)
         size_t n = min_size(raw, virtual_size > raw ? virtual_size : raw);
         if (address + n > size || offset + n > pe.size) return fail("module: section out of range");
         memcpy(image->flat.data + address, p + offset, n);
+        if (address < first) first = address;
     }
+
+    // The stub adds the address of a relocation block to the base: it may wrap
+    if (first > image->entry || first > image->relocations || image->relocations + image->relocations_size > size)
+        return fail("module: entry or relocations out of range");
+    for (size_t at = image->relocations, end = at + image->relocations_size; at + 8 <= end;) {
+        u32 block_size = read32(image->flat.data + at + 4);
+        if (block_size < 8) break;
+        write32(image->flat.data + at, read32(image->flat.data + at) - (u32)first);
+        at += block_size;
+    }
+    image->flat.size -= first;
+    memmove(image->flat.data, image->flat.data + first, image->flat.size);
+    image->entry -= first;
+    image->relocations -= first;
+    image->base += first;
     return true;
 }
 
@@ -145,8 +162,8 @@ bool module_install(Bytes *kernel, Bytes *overlay, u32 overlay_address, Bytes pe
     bytes_append(overlay, patched, sizeof patched);
     write32(kernel->data + overlay_init_call - KERNEL_BASE + 1, stub_address - (overlay_init_call + 5));
 
-    printf("  module   %zu KiB image, entry +%#x, %zu bytes LZX at %#x; stub at %#x (overlay init %#x)\n",
-           image.flat.size / 1024, image.entry, packed->size, rom_address, stub_address, overlay_init);
+    printf("  module   %zu bytes image, entry +%#x, %zu bytes LZX at %#x; stub at %#x (overlay init %#x)\n",
+           image.flat.size, image.entry, packed->size, rom_address, stub_address, overlay_init);
     bytes_free(&image.flat);
     return true;
 }

@@ -317,6 +317,7 @@ static void publish(void)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
 
     static const char *const needed[] = { DASH_DATA "settings3.xip", DASH_DATA "mainmenu5.xip", FONT_HEAD, FONT_BODY };
     for (u32 i = 0; i < sizeof needed / sizeof *needed; i++) {

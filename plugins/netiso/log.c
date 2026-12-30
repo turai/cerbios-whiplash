@@ -1,18 +1,11 @@
 #include <xboxkrnl/xboxkrnl.h>
 #include "log.h"
 
-#define LOG_FILE "\\Device\\Harddisk0\\Partition1\\Cerbios\\netiso.log"
-#define FILE_OVERWRITE_IF_ 5
-#define FILE_OPEN_IF_ 3
-// Kept across boots, so a session of several titles keeps each one's stats
-// (each boot logs the title before it); started over once past this size.
-#define LOG_KEEP_BYTES 65536
 // The running title's stats, rewritten while it runs; the next boot moves
 // them into the log.
 #define SNAPSHOT_FILE "\\Device\\Harddisk0\\Partition1\\Cerbios\\netiso-title.log"
 #define FILE_OPEN_ 1
-
-static bool started;
+#define FILE_OVERWRITE_IF_ 5
 
 static void put(char *line, ULONG *used, ULONG capacity, char c)
 {
@@ -53,34 +46,8 @@ static bool open_file_as(HANDLE *file, const char *path, ACCESS_MASK access, ULO
     IO_STATUS_BLOCK io;
     RtlInitAnsiString(&name, path);
     InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    return NT_SUCCESS(NtCreateFile(file, access | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL,
-                                   access & FILE_APPEND_DATA ? 3 : 0,  // a log is shared: two threads may write at once
+    return NT_SUCCESS(NtCreateFile(file, access | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
                                    disposition, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE));
-}
-
-static bool open_log(HANDLE *file, ULONG disposition)
-{
-    return open_file_as(file, LOG_FILE, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, disposition);
-}
-
-static void append(const char *line, ULONG length)
-{
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    IO_STATUS_BLOCK io;
-    HANDLE file;
-    if (!open_log(&file, FILE_OPEN_IF_)) return;
-    if (!started) {
-        FILE_STANDARD_INFORMATION standard;
-        if (NT_SUCCESS(NtQueryInformationFile(file, &io, &standard, sizeof standard, FileStandardInformation)) &&
-            standard.EndOfFile.QuadPart > LOG_KEEP_BYTES) {
-            NtClose(file);
-            if (!open_log(&file, FILE_OVERWRITE_IF_)) return;
-        }
-    }
-    started = true;
-    LARGE_INTEGER end = { .QuadPart = -1 };
-    NtWriteFile(file, NULL, NULL, NULL, &io, (void *)line, length, &end);
-    NtClose(file);
 }
 
 static char snapshot[2048];
@@ -117,19 +84,7 @@ void snapshot_restore(void)
     NtClose(file);
     ULONG length = NT_SUCCESS(status) ? (ULONG)io.Information : 0;
     if (!length) return;
-    append(snapshot, length);
+    snapshot[length - 1] = 0;  // the last line's end: note() makes one
+    note("%s", snapshot);
     if (open_file_as(&file, SNAPSHOT_FILE, FILE_WRITE_DATA, FILE_OVERWRITE_IF_)) NtClose(file);  // emptied: moved
-}
-
-void note(const char *text, ...)
-{
-    char line[400];
-    __builtin_va_list args;
-    __builtin_va_start(args, text);
-    ULONG length = format(line, sizeof line - 1, text, args);
-    __builtin_va_end(args);
-    line[length++] = '\n';
-    line[length] = 0;
-    DbgPrint("netiso: %s", line);
-    append(line, length);
 }

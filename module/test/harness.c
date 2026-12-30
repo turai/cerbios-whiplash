@@ -21,6 +21,7 @@ static int sys(int n, int a, int b, int c, int d, int e, int f)
 #define S_CLOSE 6
 #define S_UNLINK 10
 #define S_LSEEK 19
+#define S_RENAME 38
 #define S_READ 3
 #define S_MMAP2 192
 #define S_GETDENTS64 220
@@ -117,8 +118,8 @@ static NTSTATUS NTAPI m_NtCreateFile(HANDLE *h, u32 acc, OBJECT_ATTRIBUTES *oa, 
     (void)acc; (void)al; (void)attrs; (void)share; (void)opt;
     H *x = map(0, 4096);
     if (!host_path(oa->ObjectName, x->path)) return (NTSTATUS)0xC0000033;
-    if (disp != FILE_OVERWRITE_IF) die("unexpected create disposition");
-    x->fd = sys(S_OPEN, (int)x->path, 01 | 0100 | 01000, 0644, 0, 0, 0);
+    if (disp != FILE_OVERWRITE_IF && disp != FILE_OPEN_IF) die("unexpected create disposition");
+    x->fd = sys(S_OPEN, (int)x->path, 02 | 0100 | (disp == FILE_OVERWRITE_IF ? 01000 : 0), 0644, 0, 0, 0);
     if (x->fd < 0) return (NTSTATUS)0xC0000034;
     *h = x;
     io->Status = 0;
@@ -144,6 +145,19 @@ static NTSTATUS NTAPI m_NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *io, vo
     io->Status = 0;
     return 0;
 }
+static NTSTATUS NTAPI m_NtSetInformationFile(HANDLE h, IO_STATUS_BLOCK *io, const void *info, u32 len, u32 cls)
+{
+    H *x = h;
+    const struct { u32 replace; HANDLE root; ANSI_STRING name; } *rename = info;
+    char to[256];
+    if (cls != 10 || len != sizeof *rename || rename->replace || rename->root || !host_path(&rename->name, to)) die("unexpected rename");
+    if (sys(S_RENAME, (int)x->path, (int)to, 0, 0, 0, 0) < 0) return (NTSTATUS)0xC0000034;
+    out("  [mock] renamed to "); out(to); out("\n");
+    io->Status = 0;
+    return 0;
+}
+static u8 irql;
+static u8 NTAPI m_KeGetCurrentIrql(void) { return irql; }
 static NTSTATUS NTAPI m_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK *io, void *buf, u32 len, s64 *off)
 {
     (void)ev; (void)apc; (void)ctx;
@@ -200,8 +214,16 @@ static void *NTAPI m_MmAllocateContiguousMemory(u32 n)
     out("  [mock] MmAllocateContiguousMemory("); outx(n); out(") = "); outx((u32)p); out("\n");
     return p;
 }
-static void *NTAPI m_MmAllocateContiguousMemoryEx(u32 n, u32 low, u32 high, u32 align, u32 protect) { (void)low; (void)high; (void)align; (void)protect; return m_MmAllocateContiguousMemory(n); }
-static void NTAPI m_MmFreeContiguousMemory(void *p) { out("  [mock] MmFreeContiguousMemory "); outx((u32)p); out("\n"); }
+static u32 room_pages, room_freed;
+static void *NTAPI m_MmAllocateContiguousMemoryEx(u32 n, u32 low, u32 high, u32 align, u32 protect)
+{
+    (void)align; (void)protect;
+    if (high - low != 4095) return m_MmAllocateContiguousMemory(n);
+    if (n != 4096 || low & 4095) die("not one page"); /* the loader takes a row again, page by page */
+    room_pages++;
+    return map(0x40000000 | low, 4096);
+}
+static void NTAPI m_MmFreeContiguousMemory(void *p) { room_freed++; out("  [mock] MmFreeContiguousMemory "); outx((u32)p); out("\n"); }
 static void *NTAPI m_MmAllocateSystemMemory(u32 n, u32 protect) { (void)protect; return m_MmAllocateContiguousMemory(n); }
 static u32 NTAPI m_MmFreeSystemMemory(void *p, u32 n) { (void)p; return n; }
 static void NTAPI m_MmPersistContiguousMemory(void *p, u32 n, u8 persist) { (void)n; out("  [mock] MmPersistContiguousMemory "); outx((u32)p); out(persist ? " on\n" : " off\n"); }
@@ -228,8 +250,9 @@ static NTSTATUS NTAPI m_NtFlushBuffersFile(HANDLE h, IO_STATUS_BLOCK *io) { (voi
 static NTSTATUS NTAPI m_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK *io, const void *buf, u32 n,
                                     s64 *offset)
 {
-    (void)ev; (void)apc; (void)ctx; (void)offset;
+    (void)ev; (void)apc; (void)ctx;
     H *x = h;
+    if (*offset == -1) sys(S_LSEEK, x->fd, 0, 2, 0, 0, 0);
     int w = sys(S_WRITE, x->fd, (int)buf, (int)n, 0, 0, 0);
     if (w < 0) return (NTSTATUS)0xC0000001;
     io->Status = 0;
@@ -276,7 +299,16 @@ static u8 NTAPI m_MmIsAddressValid(void *p) { u32 a = (u32)p; return (a >= 0x100
 static u32 total_pages = 0x8000;  /* 128 MB */
 static NTSTATUS NTAPI m_MmQueryStatistics(u32 *statistics) { statistics[1] = total_pages; return 0; }
 static u32 dbg_calls;
-static u32 m_DbgPrint(const char *s, ...) { dbg_calls++; out("  [dbg] "); out(s); return 0; }
+static u32 m_DbgPrint(const char *s, ...)
+{
+    dbg_calls++;
+    __builtin_va_list args;
+    __builtin_va_start(args, s);
+    out("  [dbg] ");
+    out(!compare_names(s, "%s") ? __builtin_va_arg(args, const char *) : s);
+    __builtin_va_end(args);
+    return 0;
+}
 
 /* ------------------------------------------------------ fake kernel */
 static void build_kernel(void)
@@ -295,7 +327,7 @@ static void build_kernel(void)
     u32 *fns = (u32 *)(k + 0x1100);
     struct { u32 ord; void *fn; } t[] = {
         {8, m_DbgPrint}, {14, m_ExAllocatePool}, {17, m_ExFreePool}, {45, m_HalReadSMBusValue},
-        {50, m_HalWriteSMBusValue}, {99, m_KeDelayExecutionThread}, {151, m_KeStallExecutionProcessor}, {198, m_NtFlushBuffersFile}, {236, m_NtWriteFile}, {165, m_MmAllocateContiguousMemory}, {166, m_MmAllocateContiguousMemoryEx}, {167, m_MmAllocateSystemMemory}, {172, m_MmFreeSystemMemory},
+        {50, m_HalWriteSMBusValue}, {99, m_KeDelayExecutionThread}, {103, m_KeGetCurrentIrql}, {226, m_NtSetInformationFile}, {151, m_KeStallExecutionProcessor}, {198, m_NtFlushBuffersFile}, {236, m_NtWriteFile}, {165, m_MmAllocateContiguousMemory}, {166, m_MmAllocateContiguousMemoryEx}, {167, m_MmAllocateSystemMemory}, {172, m_MmFreeSystemMemory},
         {171, m_MmFreeContiguousMemory}, {178, m_MmPersistContiguousMemory}, {187, m_NtClose}, {190, m_NtCreateFile}, {202, m_NtOpenFile},
         {207, m_NtQueryDirectoryFile}, {211, m_NtQueryInformationFile}, {219, m_NtReadFile},
         {174, m_MmIsAddressValid}, {181, m_MmQueryStatistics},
@@ -387,6 +419,13 @@ int main(int argc, char **argv)
         out("\n");
     }
     if (thread_start) { out("running plugin thread\n"); run_thread(); }
+    u32 last = 0;
+    for (Plugin *p = plugins; p; p = p->next) {
+        out("plugin "); out(p->path + sizeof PLUGIN_DIRECTORY); out(" "); outx(p->start); out(" to "); outx(p->end); out("\n");
+        if (last && last != p->start) die("the plugins are not back to back");
+        last = p->end;
+    }
+    out("room pages "); outx(room_pages); out(" freed with the row itself "); outx(room_freed); out("\n");
     out("kernel last section "); out((const char *)(KERNEL_BASE + 0x80 + 24 + 0xE0)); out("\n");
     out("fan result "); outx(*(u8 *)0x80060000); out(" (55 = SetFan not called, aa = boosted, else percent)\n");
     out("privileged instructions emulated "); outx(privileged_steps); out("\n");

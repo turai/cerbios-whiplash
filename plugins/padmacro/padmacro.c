@@ -403,6 +403,7 @@ static void title_loaded(void)  // every plugin is loaded by now
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     if (!titlehook_install(info, title_loaded)) {
         note("unknown Cerbios build: not loaded");
         return STATUS_UNSUCCESSFUL;

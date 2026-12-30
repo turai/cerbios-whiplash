@@ -227,6 +227,7 @@ static void start_network(void)
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
     if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
     char *ini = ini_load();
     bool on = ini_bool(ini, "XDI", true);
     ini_number(ini_value(ini, "XDI_FPS"), &fps);

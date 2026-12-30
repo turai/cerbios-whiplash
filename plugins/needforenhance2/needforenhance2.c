@@ -12,13 +12,13 @@
 // Logs to E:\Cerbios\needforenhance2.log.
 #include <xboxkrnl/xboxkrnl.h>
 #include "../plugin.h"
+#include "../note.h"
 #include "../cerbios.h"
 #include "../ini.h"
 #include "../titlehook.h"
 #include "../perf/api.h"
 #include "widescreen_fov.h"
 
-#define LOG_FILE "\\Device\\Harddisk0\\Partition1\\Cerbios\\needforenhance2.log"
 #define TITLE_NFSU2 0x4541005Au
 #define STOCK_CLAMP 0x3FDFu
 #define EXTRA_POOL (20u << 20)
@@ -41,11 +41,6 @@ static const PLUGIN_INFO *plugin;
 
 #define FILE_OPEN_IF_ 3
 
-static void put(char *line, ULONG *used, ULONG capacity, char c)
-{
-    if (*used + 2 < capacity) line[(*used)++] = c;
-}
-
 static HANDLE open_append(const char *path)
 {
     ANSI_STRING name;
@@ -65,38 +60,6 @@ static void append(HANDLE file, const void *data, ULONG length)
     IO_STATUS_BLOCK io;
     LARGE_INTEGER end = { .QuadPart = -1 };
     NtWriteFile(file, NULL, NULL, NULL, &io, (PVOID)data, length, &end);
-}
-
-// note("text %x %u", ...): hex or decimal ULONGs only.
-static void note(const char *text, ...)
-{
-    char line[160];
-    ULONG used = 0;
-    __builtin_va_list args;
-    __builtin_va_start(args, text);
-    for (; *text; text++) {
-        if (*text != '%') {
-            put(line, &used, sizeof line, *text);
-            continue;
-        }
-        text++;
-        ULONG value = __builtin_va_arg(args, ULONG), base = *text == 'x' ? 16 : 10;
-        char digits[12];
-        int count = 0;
-        do digits[count++] = "0123456789abcdef"[value % base]; while ((value /= base) && count < 12);
-        while (count) put(line, &used, sizeof line, digits[--count]);
-    }
-    __builtin_va_end(args);
-    put(line, &used, sizeof line, '\r');
-    put(line, &used, sizeof line, '\n');
-    line[used] = 0;
-    DbgPrint("needforenhance2: %s", line);
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-
-    HANDLE file = open_append(LOG_FILE);
-    if (!file) return;
-    append(file, line, used);
-    NtClose(file);
 }
 
 // Same as titlepatch: game .text is read-only, so write with WP lifted.
@@ -2168,8 +2131,10 @@ static bool find_kernel_sites(void)
 
 NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
 {
-    if (info->abi_version != PLUGIN_ABI_VERSION || !cerbios_supported()) {
-        note("unsupported Cerbios build or loader ABI, not loading");
+    if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    note_open(info, false);
+    if (!cerbios_supported()) {
+        note("unsupported Cerbios build, not loading");
         return STATUS_UNSUCCESSFUL;
     }
     plugin = info;

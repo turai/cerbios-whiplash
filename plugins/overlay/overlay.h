@@ -4,13 +4,11 @@
 #include "../usbpad/api.h"
 #include "api.h"
 #include "../gpu/api.h"
+#include "../note.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
-
-// log.c: a line to E:\Cerbios\overlay.log (and DbgPrint). %s %u %x, width digits.
-void note(const char *text, ...);
 
 // files.c (passive level)
 HANDLE file_open(const char *path);  // read-only, NULL if missing

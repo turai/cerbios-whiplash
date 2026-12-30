@@ -8,6 +8,7 @@
  *
  * filter.c and macro.c know nothing of the console, so they also build on a PC. */
 #include <stdbool.h>
+#include "../note.h"
 
 typedef unsigned char u8;
 typedef unsigned long u32;
@@ -91,4 +92,3 @@ int filter_run(Filter *f, const Profile *profile, u8 *report, u32 ms);
 void filter_away(Filter *f);  // the title does not get the pad now: what is held is over
 u32 filter_targets(u32 modifier);  // the buttons that can have autofire with this modifier
 
-void note(const char *text, ...);  // log.c: a line to E:\Cerbios\padmacro.log

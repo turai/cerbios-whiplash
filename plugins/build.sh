@@ -5,9 +5,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 R=${RXDK:-$HOME/.local/share/rxdk}
 L=$R/llvm/xbox-linux-x64/bin
-CF="-std=c23 --target=i386-pc-win32 -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -O2 -Wall -I$R/sdk/include"
+# -ffunction-sections -fdata-sections: the linker leaves out what a plugin does not use
+CF="-std=c23 --target=i386-pc-win32 -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -O2 -ffunction-sections -fdata-sections -Wall -I$R/sdk/include"
 mkdir -p build
 "$L/clang" $CF -c ../module/crt.c -o build/crt.obj  # memcpy/memset for struct copies
+"$L/clang" $CF -c note.c -o build/note.obj  # the way to the loader's log (note.h)
 for d in */; do
   n=${d%/}; [ "$n" = build ] && continue
   objs=()
@@ -35,6 +37,6 @@ for d in */; do
   # for more than 32 bytes of alignment.
   "$L/lld" -flavor link /nologo /dll /nodefaultlib /entry:PluginEntry /base:0x10000 \
     /driver /align:32 /filealign:32 \
-    /dynamicbase /subsystem:native /out:build/$n.dll "${objs[@]}" build/crt.obj "$R/sdk/lib/libkernel.lib"
+    /dynamicbase /subsystem:native /out:build/$n.dll "${objs[@]}" build/crt.obj build/note.obj "$R/sdk/lib/libkernel.lib"
   echo "built build/$n.dll"
 done
