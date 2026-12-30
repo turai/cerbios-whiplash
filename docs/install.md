@@ -89,7 +89,7 @@ starting.
 | You want | Copy |
 |---|---|
 | Games from a PC or NAS over the network | `netcore.dll`, `netiso.dll` |
-| Games and files from a USB stick (in testing) | `usbpad.dll`, `usbdrive.dll`, `fatfsd.dll` |
+| Games and files from a USB stick (in testing) | `usbpad.dll`, `usbdrive.dll`, `fsd.dll`, `fatfsd.dll` (FAT32, exFAT), `ntfsd.dll` (NTFS) or `ext4d.dll` (ext4) |
 | USB controllers, and Bluetooth ones (see below) | `usbpad.dll` |
 | Headsets on those controllers (in testing) | `usbpad.dll`, `voicepad.dll` |
 | Autofire and macros (in testing) | `usbpad.dll`, `padmacro.dll`, and the menu's two files |
@@ -104,6 +104,9 @@ starting.
 
 `ledtest.dll` and `overlaydemo.dll` are examples for developers.
 
+A USB drive can also stay inside the console, on a [fifth USB port](usb-port-5.md) that
+you solder on.
+
 > **Warning: only use `fanquiet` with proper cooling.** The single stock fan is
 > not enough for an overclocked console without the boost.
 
@@ -113,7 +116,8 @@ Also copy `overlay\pad.ovi` to `E:\Cerbios\overlay\`. It is the controller icon.
 
 **Two tabs start games:**
 
-- **FILES:** ISO, CCI and XBE files from the hard disk.
+- **FILES:** ISO, CCI and XBE files from the hard disk and from USB drives, which have a
+  USB symbol.
 - **NETWORK:** the server's images. To see game titles there, copy `overlay.dll`
   and `netiso.dll` from the same build.
 

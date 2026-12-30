@@ -79,7 +79,7 @@ two words and repoint the context (stack location +0x24 for this driver;
 routine 0x8002CED3 at +0x20) while still inside its dispatch. A read
 across the end of a split image's part is two sub-IRPs, and "left" is 2 before the
 first is sent: two copies would never count down to 0, so the driver must finish
-the first before it returns (plugins/fatfsd does both). A compressed image
+the first before it returns (plugins/fsd does both). A compressed image
 (`'d'`) is not affected: its helper 0x8002C31F waits for each read. The routine
 itself (0x8002CED3) is fine from any thread: it merges status, frees the
 sub-IRP, drops the slot reference (0x8002CBAF) and completes the original

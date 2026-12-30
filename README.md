@@ -39,8 +39,11 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
 | Plugin | What it does |
 |---|---|
 | [`netiso`](#netiso) | Mounts disc images over the network |
-| [`usbdrive`](#usbdrive) | USB sticks as one more drive: games, homebrew, copying files (in testing) |
-| [`fatfsd`](#fatfsd) | FAT32 and exFAT, on USB sticks and on the internal disk (in testing) |
+| [`usbdrive`](#usbdrive) | USB sticks as more drives: games, homebrew, copying files (in testing) |
+| [`fsd`](#other-file-systems) | Other file systems than FATX, on USB sticks and on the internal disk (in testing). Needs one or more of the following |
+| [`fatfsd`](#other-file-systems) | FAT32 and exFAT for `fsd` (in testing) |
+| [`ntfsd`](#other-file-systems) | NTFS for `fsd` (in testing) |
+| [`ext4d`](#other-file-systems) | ext4, ext3 and ext2 (Linux) for `fsd` (in testing) |
 | [`overlay`](#overlay) | A menu in the dashboard's look, over any game |
 | [`usbpad`](#usbpad) | Xbox 360, Xbox One / Series and PlayStation controllers |
 | [`voicepad`](#voicepad) | Voice chat through those controllers (in testing) |
@@ -115,21 +118,28 @@ box on the same network as the Xbox.
 
 ### usbdrive
 
-[`usbdrive`](plugins/usbdrive) shows a USB stick as one more hard disk partition,
-so dashboards and games use it like any other drive. XBEs and disc images start
-from it. Needs `usbpad`, and `fatfsd` for sticks formatted on a PC.
+[`usbdrive`](plugins/usbdrive) shows the partitions of a USB stick as more
+partitions of the hard disk, so programs use them like any other drive. XBEs and
+disc images start from them. Needs `usbpad`, and for sticks formatted on a PC `fsd`
+with `fatfsd`, `ntfsd` or `ext4d` ([other file systems](#other-file-systems)).
 
-- **To use it,** plug the stick in with a USB-to-Xbox port adapter. It gets the
-  first free letter from F: on; `USBDRIVE_LETTER` picks another one.
-- **UIX Lite** looks for drives only once. With the stick in, choose
-  General Settings > **Rescan Partitions** in its configuration. It knows F: and G:
-  only: when the hard disk has both, UIX does not show the stick.
+- **To use it,** plug the stick in with a USB-to-Xbox port adapter. Each partition
+  (GPT or MBR) gets a letter, the free ones from F: to N:, for as long as the stick
+  is in. `USBDRIVE_LETTER = H` starts at H:. One stick at a time.
+- **The [overlay](#overlay)** lists them in its FILES tab, with a USB symbol, as soon
+  as the stick is in.
+- **Dashboards** do not know drives that come and go, so have the stick in when they
+  start. UIX Lite also needs General Settings > **Rescan Partitions** in its
+  configuration, once. It knows F: and G: only.
 - **It is slow:** about 1 MB/s, all that the Xbox's USB 1.1 can do. Games load
   much longer than from the hard disk.
 - **Copying in UIX looks like a freeze.** There is no progress bar and the menu
   stands still until the copy is done: about 3 minutes for 133 MB.
-- **USB hard disks** are untested. They need their own power supply: the
-  controller port is not made for what they draw.
+- **USB hard disks** need their own power supply in a controller port, which is not
+  made for what they draw. One has been tried so far, a 2.5" HGST Touro Mobile on the
+  [fifth port](docs/usb-port-5.md) of a 1.6: Halo 2 ran from it.
+- **A fifth USB port** is on every console's chipset, without a socket. If you solder
+  one on, a USB drive can stay inside: [how to](docs/usb-port-5.md).
 
 > **Warning: do not use a dashboard's Format while a stick is plugged in.** What it
 > does to the stick is untested.
@@ -140,27 +150,97 @@ from it. Needs `usbpad`, and `fatfsd` for sticks formatted on a PC.
 - On hardware (128 MB, UIX Lite 0.6, exFAT sticks of 8 and 64 GB): netbrowse,
   GTA San Andreas as extracted files, Batman Begins as a CCI, and copying files
   to the stick, read back the same.
-- In xemu: FATX, FAT32 and exFAT sticks, and pulling the stick out while it is
-  read.
-- `USBDRIVE_LOG = True` writes the stick's name and speed to
-  `E:\Cerbios\usbdrive.log`.
+- In xemu: FATX, FAT32, exFAT, NTFS and ext4 sticks, sticks with four and five
+  partitions, changing sticks, and pulling the stick out while it is read or written.
+- The fifth port on hardware, on a 1.0 and a 1.6: an exFAT stick was found on both.
+  On the 1.6, Batman Begins ran from it as a CCI, and a file copied to it read back the same.
+- `E:\Cerbios\usbdrive.log` has the stick's name and its partitions;
+  `USBDRIVE_LOG = True` adds its speed.
 
 </details>
 
-### fatfsd
+### Other file systems
 
-[`fatfsd`](plugins/fatfsd) adds FAT32 and exFAT to the Xbox, which knows only its
-own FATX. With it a stick formatted on a PC works in the Xbox, for reading and
-writing.
+The Xbox knows only its own file system, FATX. [`fsd`](plugins/fsd) lets it use
+others, for reading and writing, so a stick formatted on a PC works in the Xbox.
+Each file system is a plugin of its own beside `fsd`: leave out the ones you do not
+need, and they take no memory.
 
-- Use **exFAT**. FAT32 works too, but holds no file over 4 GB.
+| Plugin | File systems | Memory for its code | At most while it runs |
+|---|---|---|---|
+| `fsd.dll` (always needed) | none | 14 KB | 68 KB, once there is a drive that needs it |
+| [`fatfsd.dll`](plugins/fatfsd) | FAT32, exFAT | 27 KB | 1 KB for each open file, up to 17 KB for a large one in many pieces |
+| [`ntfsd.dll`](plugins/ntfsd) | NTFS | 105 KB | about 310 KB for each NTFS drive |
+| [`ext4d.dll`](plugins/ext4d) | ext4, ext3, ext2 | 83 KB | about 170 KB for each such drive |
+
+> **64 MB consoles are not officially supported.** It may work there: use as few
+> plugins as possible, and exFAT if you can choose.
+
+- **Use exFAT if you can choose:** it needs the least memory, and every PC knows it.
+  FAT32 works too, but holds no file over 4 GB. NTFS and ext4 are for drives that
+  already have them. ext4 is about as fast as exFAT; many small files take about
+  twice as long to copy to NTFS.
 - It works for the hard disk's F: and G: too, if they are formatted that way
   (tested in xemu only). There is no tool here that does the formatting.
 - Names may be longer than FATX's 42 characters.
 - FATX drives stay with Cerbios' own code.
-- NTFS and ext4 are not supported.
-- The FAT code is [FatFs](http://elm-chan.org/fsw/ff/) by ChaN, a git submodule:
-  run `git submodule update --init` once before building.
+- `FATFSD_FAT = False` and `FATFSD_EXFAT = False` in `plugins.ini` turn off one of
+  the two. That saves no memory.
+- When there is too little memory left, a change is refused before it begins, so
+  that nothing on the drive is left half done.
+
+**On NTFS drives:**
+
+- A drive that Windows did not shut down properly can only be read, and so can one
+  from a PC with Fast Startup on. Use "Safely remove" in Windows.
+- Files that Windows compressed can be read, replaced and deleted, but not changed.
+  Encrypted ones cannot be opened.
+- The first look at the free space of a big drive takes a while: about 15 seconds
+  for 500 GB over USB (calculated, not measured).
+- Switching the Xbox off or pulling the stick while it writes loses the file that
+  was being written. Run `chkdsk X: /f` in Windows afterwards: the drive needs a
+  repair, and Windows does not notice that by itself.
+
+**On ext4 drives:**
+
+- Switching the Xbox off or pulling the stick while it writes does not damage the
+  drive: changes go through its journal, as in Linux. Only what was written in the
+  last moments is lost. ext3 works the same way.
+- ext2 has no journal. After such a moment the Xbox only reads it until you run
+  `e2fsck` on a PC.
+- A drive that Linux did not unmount can often only be read. Mount and unmount it in
+  Linux once.
+- Linux can have `Readme` and `README` in one folder. The Xbox opens the one that is
+  spelled as the program asks, else the first that fits.
+- Of the attributes only "read-only" is kept, not "hidden" or "system". New files
+  belong to root, and everybody may read and change them.
+- Links are listed, but cannot be opened. Encrypted files cannot be read.
+- What `mkfs.ext4` makes without options works. A few features you have to ask it for
+  do not: `fsd.log` or `ext4d.log` says so.
+
+<details>
+<summary>What was tested, and credits</summary>
+
+- exFAT on hardware, as described under [usbdrive](#usbdrive). FAT32, NTFS and ext4
+  in xemu only: about 1200 file checks each, then a check of the drive on a PC (NTFS
+  with Windows' `chkdsk`, ext4 with `e2fsck`).
+- ext4 on a PC as well: about 7000 simulated power cuts, after which the drive and
+  every file closed before were right, and drives exchanged with Linux in both
+  directions.
+- The memory figures for NTFS and ext4 are from the checks in xemu, while writing;
+  reading takes less. A large file in very many pieces takes more.
+- Logs in `E:\Cerbios\`: `fsd.log` lists the drives it found; `ntfsd.log` and
+  `ext4d.log` are only there after a problem.
+- The FAT code is [FatFs](http://elm-chan.org/fsw/ff/) by ChaN, the NTFS code is
+  [NTFS-3G](https://github.com/tuxera/ntfs-3g) by Tuxera and others, and the ext4 code
+  is [lwext4](https://github.com/gkostka/lwext4) by Grzegorz Kostka and others in the
+  version kept up by
+  [antimatter-studios](https://github.com/antimatter-studios/lwext4). NTFS-3G and one
+  file of lwext4 are under the GPL, version 2 or later; the EXCEPTION for the Cerbios
+  authors does not cover them. All three are git submodules: run
+  `git submodule update --init` once before building.
+
+</details>
 
 ### overlay
 
