@@ -1,17 +1,18 @@
 #pragma once
-/* usbdrive: a USB stick as a hard disk partition.
+/* usbdrive: a USB drive's partitions as hard disk partitions.
  *
  * \Device\Harddisk0\PartitionN is a table of devices in the kernel
- * (CERBIOS_BUILD.disk_partitions). usbdrive puts a device of its own into a
- * free place, so to dashboards and games the stick is one more partition, with
- * the drive letter they give that number (6 is F:). The place is taken for as
- * long as the title runs, stick or not: programs look for drives once, at
- * their start. Without a stick, opening it fails as an empty drive does.
+ * (CERBIOS_BUILD.disk_partitions). usbdrive puts devices of its own into the
+ * free places, so to dashboards and games each partition of the drive is one
+ * more of the hard disk's, with the drive letter they give that number (6 is
+ * F:). The letters are there while the drive is, and all free ones at the
+ * title's start until the bus has been looked at (LOOKING): a title that
+ * starts from the drive is opened that early, and its request waits.
  *
- * The device answers reads and writes of sectors (usbdrive.c), which the
+ * The devices answer reads and writes of sectors (usbdrive.c), which the
  * thread there does with SCSI commands (scsi.c) over usbpad's bulk transfers.
- * A stick with FATX on it needs no more: the kernel mounts it as it does a
- * partition. FAT32 and exFAT are the fatfsd plugin's. */
+ * FATX needs no more: the kernel mounts it as it does a partition. Other file
+ * systems are the fsd plugin's. One drive at a time. */
 #include <xboxkrnl/xboxkrnl.h>
 #include <stdbool.h>
 #include "../usbpad/api.h"
@@ -32,6 +33,7 @@ typedef struct Scsi {
     u8 *wrappers;     // a page, contiguous: command and status
     u32 tag;
     bool gone;        // it was pulled
+    bool apart;       // it refuses a command whose data is asked for along with it
     u64 sectors;
     u8 sense, sense_code;  // of the last command that failed (key, additional code)
 } Scsi;

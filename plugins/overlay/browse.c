@@ -16,6 +16,7 @@
 #define STEP (WINDOW / 2)  // entries a window rolls by
 #define MARGIN 8           // rolled when the cursor is this near its end (a screen of rows)
 #define FATX_NAME 42
+#define NAME_MOST 232  // characters, on a USB drive: LAUNCH_IMAGE_PATH less "\Device\Harddisk0\Partition1\"
 #define SHOWN 64
 #define PATH 300
 #define LONG_NAME 22  // characters that fit on a row, about
@@ -35,7 +36,7 @@ enum { FOLDER, DRIVE, BUSY /* a drive not mounted yet */, DISC, PROGRAM, ISO, CC
 typedef struct Item {
     const char *text;  // the name in the server's list, or a recent file's path; NULL: it is own
     u32 id;            // the game's title id, 0: none of its own
-    char own[FATX_NAME + 1];
+    char own[NAME_MOST + 1];
     u8 kind;
     u8 top;       // above the names: PINNED, RECENT and up (newest first); 0: in its place
     bool pinned;
@@ -50,7 +51,7 @@ typedef struct Browser {
     bool confirm;         // A was pressed once on the cursor's game
     const char *problem;  // the hint, until the cursor moves
     const char *empty;    // the only row when there are no entries
-    u32 passed;           // the drives: how many were passed when they were listed
+    u32 passed, drives;   // the drives: how many were passed, and which there were, when they were listed
     char shown[WINDOW][SHOWN], hint[160];
     char recent[RECENTS][PATH];  // FILES: the paths
 } Browser;
@@ -377,11 +378,12 @@ static bool walk_folder(Gather *g)
         u8 bytes[sizeof(FILE_DIRECTORY_INFORMATION) + 256];
     } entry;
     IO_STATUS_BLOCK io;
-    for (bool first = true; NT_SUCCESS(NtQueryDirectoryFile(dir, NULL, NULL, NULL, &io, &entry, sizeof entry,
-                                                            FileDirectoryInformation, NULL, first)); first = false) {
+    for (bool first = true;; first = false) {
+        NTSTATUS status = NtQueryDirectoryFile(dir, NULL, NULL, NULL, &io, &entry, sizeof entry, FileDirectoryInformation, NULL, first);
+        if (!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) break;  // that: only this name did not fit
         Item item = { 0 };
         u32 n = entry.info.FileNameLength;
-        if (n > FATX_NAME) continue;
+        if (n > NAME_MOST) continue;  // too long to be started
         for (u32 i = 0; i < n; i++) item.own[i] = entry.info.FileName[i];
         if (entry.info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) item.kind = FOLDER;
         else if (ends_with(item.own, ".xbe")) item.kind = PROGRAM;
@@ -494,7 +496,8 @@ static u8 kind_of(const char *name)
 }
 
 /* A drive is mounted at its first use after the title started, which can take most
- * of a minute (partition_state): a thread uses them all once, in the list's order.
+ * of a minute (partition_state): a thread uses them all once, in the list's order,
+ * and again when there are new ones: a USB drive's come and go while a title runs.
  * If the title was paused while it mounted one, that goes on too, but the kernel
  * must not be let to wait for it: it would wait until the title runs again (.27,
  * 2026-12-24: FILES froze). Mounted, it opens without waiting; if it is still not
@@ -502,6 +505,8 @@ static u8 kind_of(const char *name)
 #define DRIVES (2 * (sizeof letters - 1))
 static volatile PKTHREAD mounting;
 static volatile u32 passed;  // drives the thread is done with
+static volatile bool busy;   // there is a thread
+static u32 drives;           // the partitions there were when it set out, a bit each in the list's order
 
 static VOID NTAPI mount_drives(PVOID context)
 {
@@ -516,7 +521,31 @@ static VOID NTAPI mount_drives(PVOID context)
     }
     if (log_timing) note("drives ready in %u ms", KeTickCount - start);
     mounting = NULL;
+    busy = false;
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+// Sends the thread out if there are other drives than the last time; opened: or any
+// that is not mounted (another stick may have the place of the last one).
+static void look_for_drives(bool opened)
+{
+    u32 there = 0;
+    bool all = true;
+    for (u32 i = 0; i < DRIVES; i++) {
+        char path[PATH];
+        volume_path(path, i >= DRIVES / 2, letters[i % (DRIVES / 2)]);
+        Mount state = partition_state(path);
+        if (state != NO_PARTITION) there |= 1u << i;
+        if (state == NOT_MOUNTED || state == MOUNTING) all = false;
+    }
+    if (busy || (there == drives && !opened)) return;
+    drives = there;
+    passed = DRIVES;
+    if (all) return;
+    HANDLE thread;
+    passed = 0, busy = true;
+    if (NT_SUCCESS(PsCreateSystemThread(&thread, NULL, mount_drives, NULL, FALSE))) NtClose(thread);
+    else busy = false, drives = 0;  // no memory: again in a second
 }
 
 // The first list: the disc, if there is one, the last games started and the
@@ -526,7 +555,7 @@ static void show_drives(Browser *b, const char *from)
     b->count = b->cursor = 0;
     b->before = b->after = b->confirm = false;
     b->problem = NULL;
-    b->passed = passed;
+    b->passed = passed, b->drives = drives;
     if (disc_in()) b->items[b->count++] = (Item){ .kind = DISC };
     bool any = false;
     for (u32 i = 0; i < RECENTS; i++) {
@@ -557,10 +586,12 @@ static void show_drives(Browser *b, const char *from)
     place[0] = 0;
 }
 
-// Lists the drives again when more of them are there; the cursor stays on its row.
+// Lists the drives again when others are there; the cursor stays on its row.
 static void check_drives(Browser *b)
 {
-    if (place[0] || b->passed == passed) return;
+    look_for_drives(false);
+    if (place[0] && partition_state(place) == NO_PARTITION) show_drives(b, NULL);  // pulled
+    if (place[0] || (b->passed == passed && b->drives == drives)) return;
     Item at = b->cursor < b->count ? b->items[b->cursor] : (Item){ 0 };
     bool confirm = b->confirm;
     const char *problem = b->problem;
@@ -654,10 +685,8 @@ static Browser *browser_of(void *context)
     if (b == network) {
         start_asking(b);
     } else {
-        static bool started;
-        HANDLE thread;
         b->empty = "No games here";
-        if (!started && NT_SUCCESS(PsCreateSystemThread(&thread, NULL, mount_drives, NULL, FALSE))) NtClose(thread), started = true;
+        look_for_drives(true);
         if (!place[0] || !show(b, have_last ? &last : NULL)) show_drives(b, NULL);
     }
     return b;
@@ -698,6 +727,11 @@ static void write_hint(Browser *b, const Item *item)
     if (!b->problem && !b->confirm && item->kind == NETWORK) {
         put_short(b->hint, sizeof b->hint, image_file(item));
         append(b->hint, sizeof b->hint, item->pinned ? "\n[A] start   [X] unpin" : "\n[A] start   [X] pin");
+        return;
+    }
+    if (!b->problem && !b->confirm && !item->top && length_of(item->own) > FATX_NAME) {
+        put_short(b->hint, sizeof b->hint, item->own);
+        append(b->hint, sizeof b->hint, item->kind == FOLDER ? "\n[A] open   [B] up" : "\n[A] start   [B] up");
         return;
     }
     const char *text = b->problem ? b->problem
@@ -756,6 +790,11 @@ static unsigned long fill(void *context, OVERLAY_ROW *rows, unsigned long max)
         } else {
             set(shown, SHOWN, item->own);
             if (item->kind >= PROGRAM) trim(shown);
+            if (item->kind == DRIVE) {
+                char path[PATH];
+                volume(path, item);
+                if (partition_on_usb(path)) value = "[USB]";
+            }
         }
         rows[i].name = shown;
         set(rows[i].value, sizeof rows[i].value, value);

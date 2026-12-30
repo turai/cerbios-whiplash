@@ -783,8 +783,9 @@ static void ring(const Design *d, float x, float y, float outer, float inner, u3
     }
 }
 
-// The marks of a pinned and a recent game, their right edge at x, as wide as MARK of the text's size.
-#define MARK 0.72f
+// The marks of a pinned and a recent game and of a USB drive, their right edge at x.
+#define MARK 0.72f       // width, of the text's size
+#define USB_MARK 1.3f
 static void star(const Design *d, float x, float y, float r, u32 argb)
 {
     float centre[2] = { dx(d, x), dy(d, y) }, before[2] = { dx(d, x), dy(d, y - r) };
@@ -804,15 +805,41 @@ static void clock(const Design *d, float x, float y, float r, u32 argb)
     box(d, x + w / 2, y - w / 2, x + r * 0.5f, y + w / 2, argb);
 }
 
-static bool mark(const Design *d, const char *s, float x, float base, float size, u32 argb, bool draw)
+// A slanted stroke, w thick from top to bottom.
+static void slant(const Design *d, float x0, float y0, float x1, float y1, float w, u32 argb)
 {
-    bool pinned = same(s, "[STAR]");
-    if (!pinned && !same(s, "[CLOCK]")) return false;
+    float a[2] = { dx(d, x0), dy(d, y0 - w / 2) }, b[2] = { dx(d, x1), dy(d, y1 - w / 2) };
+    float c[2] = { dx(d, x1), dy(d, y1 + w / 2) }, e[2] = { dx(d, x0), dy(d, y0 + w / 2) };
+    tri(d, a, b, c, argb), tri(d, a, c, e, argb);
+}
+
+// The USB trident, lying: a disc, the stem to an arrow, a branch up to a disc and one down to a square.
+static void trident(const Design *d, float x, float y, float size, u32 argb)
+{
+    float x0 = x - USB_MARK * size, w = 0.075f * size, up = y - 0.25f * size, down = y + 0.25f * size;
+    float base = x - 0.24f * size;
+    ring(d, x0 + 0.13f * size, y, 0.13f * size, 0, argb);
+    box(d, x0 + 0.2f * size, y - w / 2, base, y + w / 2, argb);
+    float a[2] = { dx(d, base), dy(d, y - 0.13f * size) }, b[2] = { dx(d, x), dy(d, y) }, c[2] = { dx(d, base), dy(d, y + 0.13f * size) };
+    tri(d, a, b, c, argb);
+    slant(d, x0 + 0.33f * size, y, x0 + 0.55f * size, up, w * 1.4f, argb);
+    box(d, x0 + 0.55f * size, up - w / 2, x0 + 0.76f * size, up + w / 2, argb);
+    ring(d, x0 + 0.8f * size, up, 0.095f * size, 0, argb);
+    slant(d, x0 + 0.5f * size, y, x0 + 0.72f * size, down, w * 1.4f, argb);
+    box(d, x0 + 0.72f * size, down - w / 2, x0 + 0.9f * size, down + w / 2, argb);
+    box(d, x0 + 0.88f * size, down - 0.09f * size, x0 + 1.06f * size, down + 0.09f * size, argb);
+}
+
+// The mark s names, if it is one; its width, or 0.
+static float mark(const Design *d, const char *s, float x, float base, float size, u32 argb, bool draw)
+{
+    bool pinned = same(s, "[STAR]"), usb = same(s, "[USB]");
+    if (!pinned && !usb && !same(s, "[CLOCK]")) return 0;
     float r = MARK / 2 * size, y = base - 0.303f * size;  // centred on the caps
-    if (!draw) return true;
-    if (pinned) star(d, x - r, y, r, argb);
-    else clock(d, x - r, y, r * 0.85f, argb);
-    return true;
+    if (draw && usb) trident(d, x, y, size, argb);
+    else if (draw && pinned) star(d, x - r, y, r, argb);
+    else if (draw) clock(d, x - r, y, r * 0.85f, argb);
+    return (usb ? USB_MARK : MARK) * size;
 }
 
 /* A battery as phones drew it around 2001: a thick outline, the contact at
@@ -874,7 +901,7 @@ static void row_value(Menu *m, const Design *d, const char *name, float left, co
                       u32 argb)
 {
     static const char *const tags[2] = { "[BATTERY ", "[CHARGING " };
-    if (mark(d, s, x, base, size, argb, true)) return;
+    if (mark(d, s, x, base, size, argb, true) > 0) return;
     int colour = colour_tag(s);
     if (colour >= 0) {
         s += COLOUR_TAG;
@@ -905,8 +932,8 @@ static void row_value(Menu *m, const Design *d, const char *name, float left, co
 static void row_name(Menu *m, const Design *d, const char *name, float left, const char *value, float right, float base,
                      float size, u32 argb)
 {
-    float taken = *value ? text_width(&m->body, value, size * d->s) / d->s : 0;
-    if (mark(d, value, 0, 0, size, 0, false)) taken = MARK * size;
+    float taken = mark(d, value, 0, 0, size, 0, false);
+    if (*value && !(taken > 0)) taken = text_width(&m->body, value, size * d->s) / d->s;
     if (taken > 3 * size) taken = 3 * size;  // a longer one is squeezed itself (row_value)
     float room = right - left - taken - (*value ? 0.4f * size : 0), width = text_width(&m->body, name, size * d->s) / d->s;
     if (width <= room || room <= 0) {

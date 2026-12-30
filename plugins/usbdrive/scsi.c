@@ -45,9 +45,20 @@ static int command(Scsi *s, const u8 *cdb, u32 cdb_length, u32 length, bool in, 
     // The command and its data in one go, the status after them: asked for together with
     // the data, xemu's stick never sends it (real ones: not tried; it would save 1 ms).
     USBPAD_BULK pieces[2] = { { cbw, CBW_SIZE, 0, false }, { s->buffer, length, 0, in } }, status = { csw, CSW_SIZE, 0, true };
-    int result = s->usb->usb_bulk(s->device.id, pieces, 2, timeout_ms);
+    int result = USBPAD_USB_OK;
+    if (s->apart) {
+        result = s->usb->usb_bulk(s->device.id, pieces, 1, timeout_ms);
+        if (result == USBPAD_USB_OK && length) result = s->usb->usb_bulk(s->device.id, pieces + 1, 1, timeout_ms);
+    } else {
+        result = s->usb->usb_bulk(s->device.id, pieces, 2, timeout_ms);
+    }
+    bool taken = pieces[0].moved == CBW_SIZE;
+    if (!taken && result == USBPAD_USB_STALL && !s->apart) {
+        note("the drive refused a command: from now on its data is asked for after it");
+        s->apart = true;
+    }
     // Less data than asked for, or none: the status still comes
-    for (int t = 0; t < 2 && !status.moved && result != USBPAD_USB_GONE && result != USBPAD_USB_TIMEOUT; t++) {
+    for (int t = 0; t < 2 && taken && !status.moved && result != USBPAD_USB_GONE && result != USBPAD_USB_TIMEOUT; t++) {
         if (result == USBPAD_USB_STALL) clear_halt(s, s->device.bulk_in), clear_halt(s, s->device.bulk_out);
         result = s->usb->usb_bulk(s->device.id, &status, 1, timeout_ms);
     }

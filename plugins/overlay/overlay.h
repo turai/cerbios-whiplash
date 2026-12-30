@@ -23,6 +23,7 @@ HANDLE dir_open(const char *path);  // to list it, NULL if it cannot be (a parti
 void file_close(HANDLE file);
 typedef enum { NO_PARTITION, NOT_MOUNTED, MOUNTING, MOUNTED } Mount;
 Mount partition_state(const char *path);
+bool partition_on_usb(const char *path);
 bool disk_mounting(void);
 
 // overlay.c

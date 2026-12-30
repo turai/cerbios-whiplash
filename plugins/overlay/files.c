@@ -106,23 +106,42 @@ void file_close(HANDLE file)
     if (file) NtClose(file);
 }
 
+static PDEVICE_OBJECT device_of(const char *name, u32 length)  // referenced; NULL: there is none
+{
+    ANSI_STRING text = { .Length = (USHORT)length, .MaximumLength = (USHORT)length, .Buffer = (char *)name };
+    PDEVICE_OBJECT device;
+    return NT_SUCCESS(ObReferenceObjectByName(&text, OBJ_CASE_INSENSITIVE, IoDeviceObjectType, NULL, (PVOID *)&device)) ? device : NULL;
+}
+
+static PDEVICE_OBJECT partition_of(const char *path)  // "\\Device\\Harddisk0\\Partition6\\...": its partition's
+{
+    u32 n = 0;
+    for (u32 parts = 0; path[n]; n++)
+        if (path[n] == '\\' && ++parts == 4) break;
+    return device_of(path, n);
+}
+
 /* How far the partition of a path is ("\\Device\\Harddisk0\\Partition6\\..."). It is
  * mounted at its first use after the title started: the kernel reads its whole file
  * allocation table, long on a large disk. A thread that opens it meanwhile waits. */
 Mount partition_state(const char *path)
 {
-    ANSI_STRING name;
-    PDEVICE_OBJECT device;
-    RtlInitAnsiString(&name, path);
-    u32 n = 0;
-    for (u32 parts = 0; path[n]; n++)
-        if (path[n] == '\\' && ++parts == 4) break;
-    name.Length = (USHORT)n;
-    if (!NT_SUCCESS(ObReferenceObjectByName(&name, OBJ_CASE_INSENSITIVE, IoDeviceObjectType, NULL, (PVOID *)&device)))
-        return NO_PARTITION;
+    PDEVICE_OBJECT device = partition_of(path);
+    if (!device) return NO_PARTITION;
     Mount state = device->MountedOrSelfDevice ? MOUNTED : device->DeviceLock.Header.SignalState ? NOT_MOUNTED : MOUNTING;
     ObfDereferenceObject(device);
     return state;
+}
+
+// Whether the partition of a path is usbdrive's: all its devices have one driver.
+bool partition_on_usb(const char *path)
+{
+    static const char first[] = "\\Device\\UsbDrive";
+    PDEVICE_OBJECT device = partition_of(path), usb = device_of(first, sizeof first - 1);
+    bool same = device && usb && device->DriverObject == usb->DriverObject;
+    if (device) ObfDereferenceObject(device);
+    if (usb) ObfDereferenceObject(usb);
+    return same;
 }
 
 // Whether some thread mounts a partition of the first disk: only one can at a time,
