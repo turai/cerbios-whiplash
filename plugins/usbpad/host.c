@@ -1,5 +1,6 @@
 // usbpad's own driver for the real USB0, reached through its alias page
-// (the title's accesses go to vohci.c).
+// (the title's accesses go to vohci.c), and for USB1, which has the fifth
+// port and which titles leave alone.
 //
 // Nothing here uses the controller's interrupt: host_poll runs every
 // millisecond from the timer DPC and looks at the EDs. A thread
@@ -13,7 +14,7 @@
 // it, and the bulk list is a third for drives (usbdrive, api.h version 6).
 // Transfers use the usual dummy-TD scheme (an ED is idle when HeadP ==
 // TailP). EDs and TDs only get appended, so the controller never sees a
-// half-built entry.
+// half-built entry. USB1 has an HCCA, a control and a bulk list of its own.
 #include "usbpad.h"
 #include "g726.h"
 #include "pads.h"
@@ -65,7 +66,20 @@
 // on root port 3, one in front port 4 on root port 2). pads[] and the virtual
 // controller go by root port, as the title does; what people see (the log,
 // player lights) goes by front port.
-#define FRONT(root) (((root) + 2) & 3)
+#define FRONT(root) ((root) < PLAYERS ? ((root) + 2) & 3 : (root))
+
+/* The fifth port: the chip's second controller, USB1, has a port that no
+ * console brings out; with a socket soldered on, it is root port 4 here and
+ * port 5 to people. Drives and hubs only: there is no fifth player. USB1's
+ * other port is not used. */
+#define FIFTH PLAYERS
+#define ROOTS (PLAYERS + 1)
+#define ALL_ROOTS 0x1Fu
+#define REG1(offset) (*(volatile u32 *)(USB1 + (offset)))
+#define ROOT_PORT(root) (*((root) == FIFTH ? &REG1(HC_PORT(0)) : &REG(HC_PORT(root))))
+static bool fifth;  // USB1 runs
+static bool quiet;  // no log lines: a slow retry of its port (check_root)
+
 #define TDS_PER_ED 4
 #define BULK_DEVICES 2
 #define BULK_TDS 12  // 64 KB at two pages a TD (9 if it does not start a page), a command before or a status after it, the dummy
@@ -88,10 +102,11 @@ typedef struct __attribute__((aligned(16))) {
     u16 length[BULK_TDS];
 } BulkPipe;
 
-// One allocation, physically contiguous: the HCCA first (256-byte aligned).
+// One allocation, physically contiguous: the HCCAs first (256-byte aligned).
+// [2]: USB0's, USB1's (ON_USB1).
 typedef struct {
-    u32 hcca[64];
-    Pipe control_anchor, interrupt_anchor;
+    u32 hcca[2][64];
+    Pipe control_anchor[2], interrupt_anchor;
     Pipe iso_anchor;  // ends the interrupt EDs; the isochronous ones (pad sound) follow it
     Pipe control[MAX_DEVICES];
     Pipe in[MAX_DEVICES], out[MAX_DEVICES];
@@ -101,7 +116,7 @@ typedef struct {
     u8 out_data[MAX_DEVICES][64];
     Pipe headset_in[PLAYERS], headset_out[PLAYERS];  // 360 pads' headsets
     u8 headset_in_data[PLAYERS][32], headset_out_data[PLAYERS][32];
-    Pipe bulk_anchor;
+    Pipe bulk_anchor[2];
     BulkPipe bulk_in[BULK_DEVICES], bulk_out[BULK_DEVICES];
 } Memory;
 
@@ -139,8 +154,10 @@ typedef struct {
     bool offered;
 } Device;
 
+#define ON_USB1(d) ((d)->root_port == FIFTH)
+
 static Device devices[MAX_DEVICES];
-static bool root_connected[PLAYERS];
+static bool root_connected[ROOTS];
 static u8 next_address = 1;
 
 // --- pipes ------------------------------------------------------------------
@@ -222,6 +239,15 @@ static void unlink_from(Pipe *anchor, Pipe *pipe)
     }
 }
 
+// There is something new on the list: the controller looks (it stops at an empty one).
+#define CONTROL_FILLED 0x02
+#define BULK_FILLED 0x04
+static void list_filled(const Device *d, u32 list)
+{
+    if (ON_USB1(d)) REG1(HC_COMMAND) = list;
+    else REG(HC_COMMAND) = list;
+}
+
 static void sleep_ms(u32 ms)
 {
     LARGE_INTEGER t = { .QuadPart = -(LONGLONG)ms * 10000 };
@@ -241,6 +267,10 @@ static KEVENT control_free;
 static void control_lock(void) { KeWaitForSingleObject(&control_free, Executive, KernelMode, FALSE, NULL); }
 static void control_unlock(void) { KeSetEvent(&control_free, 0, FALSE); }
 
+// Why the last request that failed did, for the log: its stage (1 setup, 2, 3), and the
+// controller's code: 1, 2 garbled, 5 silence, 15 "not now" for half a second.
+static u32 failed_stage, failed_code;
+
 // Returns bytes moved in the data stage, or -1. With the lock.
 static int control(Device *d, int index, u8 type, u8 request, u16 value, u16 windex, u16 length, void *data)
 {
@@ -259,7 +289,7 @@ static int control(Device *d, int index, u8 type, u8 request, u16 value, u16 win
     if (length) specs[count++] = (TdSpec){ (in ? TD_IN | TD_ROUNDING : TD_OUT) | TD_DATA1, memory->control_data, length };
     specs[count++] = (TdSpec){ (in && length ? TD_OUT : TD_IN) | TD_DATA1, NULL, 0 };
     pipe_queue(pipe, specs, count);
-    REG(HC_COMMAND) = 0x02;  // ControlListFilled
+    list_filled(d, CONTROL_FILLED);
     KfLowerIrql(irql);
 
     for (int waited = 0; waited < 500; waited++) {
@@ -271,7 +301,13 @@ static int control(Device *d, int index, u8 type, u8 request, u16 value, u16 win
     if (pipe_idle(pipe) && !pipe_halted(pipe)) {
         result = length ? (int)td_moved(pipe, 1, length) : 0;
         if (in && length) for (int i = 0; i < result; i++) ((u8 *)data)[i] = memory->control_data[i];
-    } else if (pipe_halted(pipe)) {
+        KfLowerIrql(irql);
+        return result;
+    }
+    failed_stage = failed_code = 0;
+    for (u32 i = 0; i < count && !failed_stage; i++)
+        if (td_code(pipe, i)) failed_stage = i + 1, failed_code = td_code(pipe, i);
+    if (pipe_halted(pipe)) {
         pipe_recover(pipe);  // halted: the controller has let go of it
         pipe->ed.head &= ~1u;
     } else {
@@ -319,12 +355,12 @@ static struct Bulk *bulk_of(int id)
 
 static bool bulk_idle(const BulkPipe *p) { return (p->ed.head & ~0xFu) == p->ed.tail; }
 
-static void bulk_pipe_init(BulkPipe *p, u32 flags)
+static void bulk_pipe_init(BulkPipe *p, const Device *d, u32 flags)
 {
     *p = (BulkPipe){ 0 };
     p->ed.flags = flags;
     p->ed.tail = p->ed.head = physical(&p->td[0]);
-    link_after(&memory->bulk_anchor, (Pipe *)p);
+    link_after(&memory->bulk_anchor[ON_USB1(d)], (Pipe *)p);
 }
 
 // The pieces that go this pipe's way, as TDs behind the dummy; false: too long. The controller starts on them at once.
@@ -408,7 +444,7 @@ int host_usb_bulk(int id, USBPAD_BULK *pieces, int count, ULONG timeout_ms)
         return USBPAD_USB_ERROR;
     }
     b->running = true;  // host_poll looks for its end
-    REG(HC_COMMAND) = 0x04;  // BulkListFilled
+    list_filled(b->device, BULK_FILLED);
     KfLowerIrql(irql);
 
     LARGE_INTEGER limit = { .QuadPart = -(LONGLONG)timeout_ms * 10000 };
@@ -418,6 +454,9 @@ int host_usb_bulk(int id, USBPAD_BULK *pieces, int count, ULONG timeout_ms)
     bulk_stop(in);
     bulk_stop(out);
     u32 code_out = bulk_count(out, pieces, count, false), code_in = bulk_count(in, pieces, count, true);
+    static u8 told;
+    if ((code_out | code_in | late) && (code_in != 9 || code_out) && told < 40)
+        told++, note("drive on front port %u: transfer failed (out %u, in %u%s)", (ULONG)FRONT(b->device->root_port) + 1, (ULONG)code_out, (ULONG)code_in, (ULONG)(late ? ", too late" : ""));
     if (code_out == 4 || code_in == 4) return USBPAD_USB_STALL;
     if (code_out) return USBPAD_USB_ERROR;
     if (code_in) return code_in == 9 ? USBPAD_USB_SHORT : USBPAD_USB_ERROR;
@@ -461,23 +500,24 @@ bool host_usb_class(const USBPAD_CLASS *driver)
     return true;
 }
 
-// Devices the class driver has not seen yet (it may come later than they). From host_thread.
+// Devices the class driver has not seen yet (it may come later than they), port 5's
+// first: that one is built in, and usbdrive takes a single drive. From host_thread.
 static void offer_devices(void)
 {
     static int last_id;
     const USBPAD_CLASS *driver = class_driver;
     if (!driver) return;
-    for (int i = 0; i < MAX_DEVICES; i++) {
-        Device *d = &devices[i];
-        if (!d->used || !d->bulk_in || !d->bulk_out || d->offered) continue;
+    for (int i = 0; i < 2 * MAX_DEVICES; i++) {
+        Device *d = &devices[i % MAX_DEVICES];
+        if (!d->used || !d->bulk_in || !d->bulk_out || d->offered || ON_USB1(d) != (i < MAX_DEVICES)) continue;
         int n = 0;
         while (n < BULK_DEVICES && bulks[n].id) n++;
         if (n == BULK_DEVICES) return;
         d->offered = true;
         struct Bulk *b = &bulks[n];
         KIRQL irql = KeRaiseIrqlToDpcLevel();
-        bulk_pipe_init(&memory->bulk_in[n], ed_flags(d->address, d->bulk_in & 0xF, d->bulk_in_size, false) | 2u << 11);
-        bulk_pipe_init(&memory->bulk_out[n], ed_flags(d->address, d->bulk_out & 0xF, d->bulk_out_size, false) | 1u << 11);
+        bulk_pipe_init(&memory->bulk_in[n], d, ed_flags(d->address, d->bulk_in & 0xF, d->bulk_in_size, false) | 2u << 11);
+        bulk_pipe_init(&memory->bulk_out[n], d, ed_flags(d->address, d->bulk_out & 0xF, d->bulk_out_size, false) | 1u << 11);
         KeInitializeEvent(&b->done, NotificationEvent, FALSE);
         b->running = false;
         b->device = d;
@@ -488,8 +528,8 @@ static void offer_devices(void)
         if (driver->attach(&usb)) continue;
         irql = KeRaiseIrqlToDpcLevel();
         b->id = 0;
-        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_in[n]);
-        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_out[n]);
+        unlink_from(&memory->bulk_anchor[ON_USB1(d)], (Pipe *)&memory->bulk_in[n]);
+        unlink_from(&memory->bulk_anchor[ON_USB1(d)], (Pipe *)&memory->bulk_out[n]);
         KfLowerIrql(irql);
         sleep_ms(2);
     }
@@ -502,8 +542,8 @@ static int bulk_remove(Device *d)
         struct Bulk *b = &bulks[i];
         if (!b->id || b->device != d) continue;
         int id = b->id;
-        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_in[i]);
-        unlink_from(&memory->bulk_anchor, (Pipe *)&memory->bulk_out[i]);
+        unlink_from(&memory->bulk_anchor[ON_USB1(d)], (Pipe *)&memory->bulk_in[i]);
+        unlink_from(&memory->bulk_anchor[ON_USB1(d)], (Pipe *)&memory->bulk_out[i]);
         b->id = 0;
         b->running = false;
         KeSetEvent(&b->done, 1, FALSE);
@@ -572,7 +612,7 @@ struct IsoAudio {
 };
 
 static u32 iso_physical(const struct IsoAudio *a, const volatile void *p) { return a->physical + (u32)((const u8 *)p - (const u8 *)a); }
-static u16 frame_number(void) { return (u16)memory->hcca[0x80 / 4]; }
+static u16 frame_number(void) { return (u16)memory->hcca[0][0x80 / 4]; }
 
 static void iso_init(struct IsoAudio *a, IsoPipe *p, u32 flags, u16 packet)
 {
@@ -912,6 +952,7 @@ void host_poll(void)
 {
     if (!memory) return;
     REG(HC_STATUS) = 0x02;  // WritebackDoneHead: let the done queue go on (the EDs say what is done)
+    if (fifth) REG1(HC_STATUS) = 0x02;
     bulk_poll();
     bool title = vohci_title_interrupt != NULL;
     for (int i = 0; i < MAX_DEVICES; i++) {
@@ -1026,7 +1067,7 @@ static void remove_device(Device *d)
         unlink_from(&memory->interrupt_anchor, &memory->in[i]);
         if (d->out_endpoint) unlink_from(&memory->interrupt_anchor, &memory->out[i]);
     }
-    unlink_from(&memory->control_anchor, &memory->control[i]);
+    unlink_from(&memory->control_anchor[ON_USB1(d)], &memory->control[i]);
     if (d->audio_on && d->kind == PAD_X360) {
         headset_unlink(d);
         d->audio_on = false;
@@ -1165,12 +1206,13 @@ static void attach(u8 root_port, int hub, u8 hub_port, bool low_speed)
     int i = device_index(d);
     KIRQL irql = KeRaiseIrqlToDpcLevel();
     pipe_init(&memory->control[i], ed_flags(0, 0, 8, low_speed));
-    link_after(&memory->control_anchor, &memory->control[i]);
+    link_after(&memory->control_anchor[ON_USB1(d)], &memory->control[i]);
     KfLowerIrql(irql);
 
     u8 device[18];
     if (request(d, 0x80, 6, 0x0100, 0, 8, device) != 8) {
-        note("front port %u: no answer", (ULONG)FRONT(root_port) + 1);
+        if (!quiet) note("front port %u: no answer (stage %u, code %u, %s speed)", (ULONG)FRONT(root_port) + 1, (ULONG)failed_stage,
+                         (ULONG)failed_code, (ULONG)(low_speed ? "low" : "full"));
         remove_device(d);
         return;
     }
@@ -1193,7 +1235,7 @@ static void attach(u8 root_port, int hub, u8 hub_port, bool low_speed)
         enumerate_hub(d);
         return;
     }
-    if (d->kind == PAD_NONE || !d->in_endpoint) return;  // kept, so it is not enumerated again
+    if (d->kind == PAD_NONE || !d->in_endpoint || ON_USB1(d)) return;  // kept, so it is not enumerated again
     int player = root_port;
     if (btpad_owns(player)) btpad_yield(player);
     if (player_taken(player)) return;
@@ -1255,37 +1297,65 @@ static void check_hub(Device *hub)
 
 // --- root ports -------------------------------------------------------------
 
+/* A root port's reset is 10 ms long, and USB wants 50 from a host: several, with no gap
+ * to speak of. */
+#define LONG_RESET_MS 50
+static void reset_root(u8 port, bool longer)
+{
+    u32 start = KeTickCount;
+    do {
+        ROOT_PORT(port) = PORT_PRS;
+        if (longer) {
+            sleep_ms(8);
+            for (int t = 0; t < 400 && !(ROOT_PORT(port) & PORT_PRSC); t++) KeStallExecutionProcessor(20);
+        }
+        for (int t = 0; t < 50 && !(ROOT_PORT(port) & PORT_PRSC); t++) sleep_ms(2);
+        ROOT_PORT(port) = PORT_PRSC;
+    } while (longer && (ROOT_PORT(port) & PORT_CCS) && KeTickCount - start < LONG_RESET_MS);
+}
+
+#define RETRIES 10
+#define SLOW_RETRY_MS 3000
+
 static void check_root(u8 port)
 {
-    u32 status = REG(HC_PORT(port));
+    if (port == FIFTH && !fifth) return;
+    static u8 retries[ROOTS];
+    static u32 slow_from;
+    u32 status = ROOT_PORT(port);
+    if (!(status & PORT_CCS)) retries[port] = 0;  // unplugged
+    // A hard disk that has given up may answer later: it keeps its power over a restart,
+    // so nothing else brings it back. Only on port 5: a try holds up the other ports.
+    quiet = port == FIFTH && retries[port] == RETRIES;
+    if (quiet && KeTickCount - slow_from >= SLOW_RETRY_MS) root_connected[port] = false;
     if (!(status & PORT_CSC) && !!(status & PORT_CCS) == root_connected[port]) return;
-    REG(HC_PORT(port)) = PORT_CSC;
+    ROOT_PORT(port) = PORT_CSC;
     for (int k = 0; k < MAX_DEVICES; k++)
         if (devices[k].used && devices[k].hub == 0 && devices[k].root_port == port) remove_device(&devices[k]);
     root_connected[port] = status & PORT_CCS;
     if (!root_connected[port]) return;
     sleep_ms(100);
-    REG(HC_PORT(port)) = PORT_PRS;
-    for (int t = 0; t < 50 && !(REG(HC_PORT(port)) & PORT_PRSC); t++) sleep_ms(2);
-    REG(HC_PORT(port)) = PORT_PRSC;
-    status = REG(HC_PORT(port));
+    reset_root(port, port == FIFTH || retries[port]);  // the pads always had the short one
+    status = ROOT_PORT(port);
     if (status & PORT_PES) {
         sleep_ms(10);
         attach(port, 0, 0, status & PORT_LSDA);
+    } else if (!quiet) {
+        note("front port %u: the reset did not open it (%x)", (ULONG)FRONT(port) + 1, (ULONG)status);
     }
     /* Nothing came of it: try again in the next round, a few times. A pad
      * still waking up (a Series pad after the bus sat idle through a title's
      * load) does not answer at first, and would stay dead until replugged. */
-    static u8 retries[PLAYERS];
     bool attached = false;
     for (int k = 0; k < MAX_DEVICES; k++)
         attached |= devices[k].used && devices[k].hub == 0 && devices[k].root_port == port;
     if (attached) retries[port] = 0;
-    else if (retries[port] < 10) {
+    else if (retries[port] < RETRIES) {
         retries[port]++;
         root_connected[port] = false;
         note("front port %u: retry %u", (ULONG)FRONT(port) + 1, (ULONG)retries[port]);
     }
+    if (port == FIFTH) slow_from = KeTickCount;
 }
 
 // USBPAD_LOG: every 10 s while anything moves: what the title did with the model, and
@@ -1336,13 +1406,24 @@ static void wake_gip_pads(void)
     }
 }
 
+/* No title seen so far touches USB1. One that starts it with its own driver
+ * gets it: ours has lost its lists then. */
+static void fifth_watch(void)
+{
+    if (!fifth || REG1(HC_HCCA) == physical(memory->hcca[1])) return;
+    fifth = false;
+    note("the title runs USB1 itself: port 5 is off");
+    for (int i = 0; i < MAX_DEVICES; i++)
+        if (devices[i].used && devices[i].hub == 0 && ON_USB1(&devices[i])) remove_device(&devices[i]);
+}
+
 static volatile bool settled;
 bool host_settled(void) { return settled; }
 bool host_plugged(int player) { return REG(HC_PORT(player)) & PORT_CCS; }
 
 // For a class driver: the bus before the title starts it (host_thread).
 static volatile bool early, bus_seen;
-static volatile u8 drive_ports = 0xF;  // by root port
+static volatile u8 drive_ports = ALL_ROOTS;  // by root port
 
 bool host_usb_start(void)
 {
@@ -1363,19 +1444,20 @@ VOID NTAPI host_thread(PVOID context)
     if (!vohci_title_interrupt) {
         note("bus started early for a drive, ports %x", (ULONG)drive_ports);
         while (!vohci_title_interrupt) {
-            for (u8 p = 0; p < PLAYERS; p++)
+            for (u8 p = 0; p < ROOTS; p++)
                 if (drive_ports >> p & 1) check_root(p);
             for (int i = 0; i < MAX_DEVICES; i++)
                 if (devices[i].used && devices[i].kind == PAD_HUB) check_hub(&devices[i]);
             offer_devices();
-            if (drive_ports == 0xF || bulks[0].id) bus_seen = true;
-            else drive_ports = 0xF;  // it is not where it was
+            if (drive_ports == ALL_ROOTS || bulks[0].id) bus_seen = true;
+            else drive_ports = ALL_ROOTS;  // it is not where it was
             sleep_ms(20);
         }
     }
     note("title started USB: looking for pads");
     for (u32 round = 0;; round++) {
-        for (u8 p = 0; p < PLAYERS; p++) check_root(p);
+        fifth_watch();
+        for (u8 p = 0; p < ROOTS; p++) check_root(p);
         for (int i = 0; i < MAX_DEVICES; i++)
             if (devices[i].used && devices[i].kind == PAD_HUB) check_hub(&devices[i]);
         settled = true;  // the Bluetooth pads may take what is left
@@ -1420,6 +1502,34 @@ static u32 *kept_page(void)
     return MmIsAddressValid(page) && page[64] == KEEP_MAGIC ? page : NULL;
 }
 
+/* USB1 with the fifth port. The board ties its over-current pins to ground,
+ * so it does nothing unless that check is off (HC_RH_A, as on USB0). It is
+ * started from its reset every time: no pad needs its bus kept running. */
+static bool fifth_start(void)
+{
+    if ((REG1(0) & 0xFF) != 0x10) return false;  // HcRevision
+    REG1(HC_DISABLE) = 0xFFFFFFFFu;
+    REG1(HC_COMMAND) = 0x01;  // HostControllerReset
+    for (int t = 0; t < 100 && (REG1(HC_COMMAND) & 1); t++) KeStallExecutionProcessor(10);
+    if (REG1(HC_COMMAND) & 1) return false;
+    pipe_init(&memory->control_anchor[1], ED_SKIP);
+    pipe_init(&memory->bulk_anchor[1], ED_SKIP);
+    REG1(HC_HCCA) = physical(memory->hcca[1]);
+    REG1(HC_CONTROL_HEAD) = physical(&memory->control_anchor[1].ed);
+    REG1(HC_CONTROL_CURRENT) = 0;
+    REG1(HC_BULK_HEAD) = physical(&memory->bulk_anchor[1].ed);
+    REG1(HC_BULK_CURRENT) = 0;
+    REG1(HC_FM_INTERVAL) = 0x2EDF | 0x2778u << 16 | 0x80000000u;
+    REG1(HC_PERIODIC_START) = 0x2A2F;
+    REG1(HC_STATUS) = 0xFFFFFFFFu;
+    REG1(HC_CONTROL) = 0x80 | 0x20 | 0x10 | 3;  // operational, bulk and control lists, 4:1
+    REG1(HC_RH_A) = 0x1200;
+    REG1(HC_RH_B) = 0;
+    REG1(HC_RH_STATUS) = 0x10000;
+    ROOT_PORT(FIFTH) = 0x100;  // port power
+    return true;
+}
+
 int host_start(void)
 {
     memory = MmAllocateContiguousMemoryEx(sizeof(Memory), 0, 0x03FFFFFF, 4096, PAGE_READWRITE | PAGE_NOCACHE);
@@ -1436,17 +1546,17 @@ int host_start(void)
     }
 
     KeInitializeEvent(&control_free, SynchronizationEvent, TRUE);
-    pipe_init(&memory->control_anchor, ED_SKIP);
-    pipe_init(&memory->bulk_anchor, ED_SKIP);
+    pipe_init(&memory->control_anchor[0], ED_SKIP);
+    pipe_init(&memory->bulk_anchor[0], ED_SKIP);
     pipe_init(&memory->interrupt_anchor, ED_SKIP);
     pipe_init(&memory->iso_anchor, ED_SKIP | ED_ISO_FORMAT);
     memory->interrupt_anchor.ed.next = physical(&memory->iso_anchor.ed);
-    for (int i = 0; i < 32; i++) memory->hcca[i] = physical(&memory->interrupt_anchor.ed);
+    for (int i = 0; i < 32; i++) memory->hcca[0][i] = physical(&memory->interrupt_anchor.ed);
 
-    REG(HC_HCCA) = physical(memory->hcca);
-    REG(HC_CONTROL_HEAD) = physical(&memory->control_anchor.ed);
+    REG(HC_HCCA) = physical(memory->hcca[0]);
+    REG(HC_CONTROL_HEAD) = physical(&memory->control_anchor[0].ed);
     REG(HC_CONTROL_CURRENT) = 0;
-    REG(HC_BULK_HEAD) = physical(&memory->bulk_anchor.ed);
+    REG(HC_BULK_HEAD) = physical(&memory->bulk_anchor[0].ed);
     REG(HC_BULK_CURRENT) = 0;
     REG(HC_FM_INTERVAL) = 0x2EDF | 0x2778u << 16 | 0x80000000u;
     REG(HC_PERIODIC_START) = 0x2A2F;
@@ -1461,19 +1571,25 @@ int host_start(void)
     }
     if (kept) {
         KeStallExecutionProcessor(2000);  // the controller has moved to the new HCCA
-        if (kept[KEEP_DRIVES] & 0xF) drive_ports = kept[KEEP_DRIVES] & 0xF;
+        if (kept[KEEP_DRIVES] & ALL_ROOTS) drive_ports = kept[KEEP_DRIVES] & ALL_ROOTS;
         if (kept[KEEP_ADDRESS] >= 1 && kept[KEEP_ADDRESS] <= 127) next_address = (u8)kept[KEEP_ADDRESS];
         kept[64] = 0;
         MmPersistContiguousMemory(kept, 4096, FALSE);
         MmFreeContiguousMemory(kept);
         note("bus kept running over the title switch");
     }
+    fifth = fifth_start();
+    if (!fifth) note("USB1 did not start: no port 5");
     return 0;
 }
 
 void host_stop(void)
 {
     if (!memory) return;
+    if (fifth) {
+        REG1(HC_CONTROL) = 0;  // reset state
+        REG1(HC_COMMAND) = 0x01;
+    }
     REG(HC_DISABLE) = 0xFFFFFFFFu;
     u32 *page = MmAllocateContiguousMemoryEx(4096, 0, 0x03FFFFFF, 4096, PAGE_READWRITE | PAGE_NOCACHE);
     if (page) {

@@ -94,7 +94,7 @@ typedef struct USBPAD_USB {
     unsigned short vendor, product;
     unsigned char klass, subclass, protocol, interface;
     unsigned char bulk_in, bulk_out;  // the endpoints' addresses
-    unsigned char front;  // the front port, 1-4
+    unsigned char front;  // the front port, 1-4; 5: the port on USB1, inside the console
 } USBPAD_USB;
 
 typedef struct USBPAD_CLASS {

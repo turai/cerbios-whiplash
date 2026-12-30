@@ -19,6 +19,7 @@
 #define USB0 0xFED00000u
 #define USB0_ALIAS 0xFED01000u
 #define USB0_IRQ 1
+#define USB1 0xFED08000u  // the chip's second controller, not trapped: titles leave it alone
 #define PLAYERS 4
 
 // The gamepad the title sees on a player port. Written by host.c/pads.c,
