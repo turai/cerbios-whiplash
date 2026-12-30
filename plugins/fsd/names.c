@@ -1,12 +1,12 @@
-// fatfsd: see fatfsd.h. Names and paths.
+// fsd: see fsd.h. Names and paths.
 //
 // The Xbox's names are plain bytes. Its programs show them as Latin-1, but a
-// name sent by FTP usually comes as UTF-8. FatFs is given UTF-8, so:
-// - to FatFs: a byte above 127 that is part of valid UTF-8 is left alone, any
+// name sent by FTP usually comes as UTF-8. File systems are given UTF-8, so:
+// - to them: a byte above 127 that is part of valid UTF-8 is left alone, any
 //   other is taken as a Latin-1 character;
-// - from FatFs: characters Latin-1 has become that one byte, all others stay
+// - from them: characters Latin-1 has become that one byte, all others stay
 //   UTF-8. They look odd on the Xbox, but the file can be opened by that name.
-#include "fatfsd.h"
+#include "fsd.h"
 
 // The length of the UTF-8 character at s, 0: it is none.
 static u32 utf8_length(const char *s, u32 left)
@@ -19,10 +19,10 @@ static u32 utf8_length(const char *s, u32 left)
     return n;
 }
 
-/* base and "\folder\file" or "folder\file": one path for FatFs. A backslash at
+/* base and "\folder\file" or "folder\file": one path for the file system. A backslash at
  * the end is dropped (the caller looks for it), and between two names there may
  * be a second one, as FATX has it. Every part must have a name; what a name may
- * hold is checked by FatFs. */
+ * hold is checked by the file system. */
 char *path_make(const char *base, const char *name, u32 length, NTSTATUS *status)
 {
     u32 used = length_of(base);
@@ -82,10 +82,4 @@ bool name_matches(const char *pattern, u32 length, const char *name, u32 name_le
     }
     while (p < length && pattern[p] == '*') p++;
     return p == length;
-}
-
-bool path_inside(const char *path, const char *folder)
-{
-    while (*folder && upper(*path) == upper(*folder)) path++, folder++;
-    return !*folder && *path == '\\';
 }

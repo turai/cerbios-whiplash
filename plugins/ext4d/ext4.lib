@@ -1,0 +1,24 @@
+# lwext4 from the submodule (lwext4/, https://github.com/antimatter-studios/lwext4, the release 1.1.4, unchanged;
+# three files by way of config/). Left out: making file systems, partitions, extended attributes, messages.
+# Line 1: flags; then the sources, relative to this directory (plugins/build.sh).
+--target=i386-w64-mingw32 -mlong-double-64 -Oz -w -std=gnu17 -Iext4d/config -Iext4d/lwext4/include
+config/ext4.c
+config/ext4_balloc.c
+config/ext4_journal.c
+lwext4/src/ext4_bcache.c
+lwext4/src/ext4_bitmap.c
+lwext4/src/ext4_block_group.c
+lwext4/src/ext4_blockdev.c
+lwext4/src/ext4_crc32.c
+lwext4/src/ext4_dir.c
+lwext4/src/ext4_dir_idx.c
+lwext4/src/ext4_extent.c
+lwext4/src/ext4_fs.c
+lwext4/src/ext4_hash.c
+lwext4/src/ext4_ialloc.c
+lwext4/src/ext4_inline.c
+lwext4/src/ext4_inode.c
+lwext4/src/ext4_super.c
+lwext4/src/ext4_trans.c
+# The C library's part, the same as ntfsd's
+../ntfsd/runtime.c

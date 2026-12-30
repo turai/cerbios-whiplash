@@ -1,247 +1,325 @@
-// fatfsd: see fatfsd.h. The way into the kernel's mount, the worker and its
-// queue, volumes coming and going.
+// fatfsd: see fatfsd.h. FatFs behind fsd's table.
 #include "fatfsd.h"
+#include "../ini.h"
 #include "../plugin.h"
-#include "../cerbios.h"
 
-#define IOCTL_PARTITION 0x74004
-#define FILE_SYSTEM_DEVICE 8   // FILE_DEVICE_DISK_FILE_SYSTEM
-#define DIRECT_IO 4            // DEVICE_OBJECT.Flags: the caller's buffer is held in memory
-#define SHUTDOWN_WAIT_MS 3000
+#define SETTABLE (AM_RDO | AM_HID | AM_SYS | AM_ARC)  // the same bits as FILE_ATTRIBUTE_*
+#define FAR_AWAY (2u << 20)      // seeking further than this is worth a map
+#define MAP_FIRST 130u           // entries: 64 pieces
+#define MAP_MOST 4096u
 
-static PKTHREAD worker;
-static KEVENT wake;                     // the worker's
-static LIST_ENTRY requests, jobs;       // IRPs; Jobs. DISPATCH_LEVEL
-static DRIVER_OBJECT driver;
-static NTSTATUS(NTAPI *fatx_mount)(PDEVICE_OBJECT disk);
-static const CERBIOS_BUILD *build;
-static void *(NTAPI *patch_branch)(void *site, void *target);
-static HAL_SHUTDOWN_REGISTRATION shutdown;
+typedef struct File {
+    FIL f;
+    DWORD *map;   // FatFs's list of the file's pieces, for seeking far
+    bool no_map;  // too many pieces for a map, or the file grows
+} File;
 
-// What the worker does besides requests, for a caller that waits.
-typedef struct Job {
-    LIST_ENTRY entry;
-    enum { MOUNT, DISMOUNT, FLUSH, REQUEST } what;
-    PDEVICE_OBJECT device;
-    PIRP irp;
-    NTSTATUS result;
-    KEVENT done;
-} Job;
+static bool fat, exfat;  // which are on
+static FILINFO info;     // 0.8 KB
 
-static void queue(LIST_ENTRY *list, LIST_ENTRY *entry)
+static Volume *volume_of(const File *file) { return (Volume *)file->f.obj.fs; }
+
+static NTSTATUS status_of(const Volume *v, FRESULT r)
 {
-    KIRQL irql = KeRaiseIrqlToDpcLevel();
-    InsertTailList(list, entry);
-    KfLowerIrql(irql);
-    KeSetEvent(&wake, 1, FALSE);
-}
-
-static LIST_ENTRY *next(LIST_ENTRY *list)
-{
-    KIRQL irql = KeRaiseIrqlToDpcLevel();
-    LIST_ENTRY *entry = list->Flink != list ? list->Flink : NULL;
-    if (entry) RemoveEntryList(entry);
-    KfLowerIrql(irql);
-    return entry;
-}
-
-static bool run(Job *job, LARGE_INTEGER *most)
-{
-    KeInitializeEvent(&job->done, NotificationEvent, FALSE);
-    queue(&jobs, &job->entry);
-    return KeWaitForSingleObject(&job->done, Executive, KernelMode, FALSE, most) == STATUS_SUCCESS;
-}
-
-/* Cerbios' virtual disc, when an ISO lies on the volume, gives its reads a
- * completion routine whose context is in its own stack frame, and that frame
- * is gone once its last read is "pending" (docs/cerbios-vdisk.md). So the read
- * gets a copy. A read across the end of a split ISO's part is two, which count
- * themselves down in that one context: the first is waited for, then the
- * second is the only one left.
- * The reader of compressed images (every other completion routine) waits for each
- * read itself, but is woken without a boost: behind a busy title that costs up
- * to 20 ms a read of 4 KB. Waited for here, it is woken with one. */
-typedef struct { PIRP irp; u32 left; } DiscContext;
-static DiscContext *disc_context(PIRP irp)
-{
-    const Stack *s = stack_of(irp);
-    return (u32)s->completion == build->vdisk_completion ? s->context : NULL;
-}
-
-static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT device, PIRP irp)
-{
-    (void)device;
-    // Completing a request can close a file, in the worker itself: nobody else would do it.
-    if (KeGetCurrentThread() == worker) return serve(irp);
-    stack_of(irp)->control |= 1;  // SL_PENDING_RETURNED
-    if (stack_of(irp)->completion) {
-        DiscContext *context = disc_context(irp);
-        DiscContext *copy = context && context->left == 1 ? ExAllocatePool(sizeof *copy) : NULL;
-        if (!copy) {
-            Job job = { .what = REQUEST, .irp = irp };
-            run(&job, NULL);
-            return STATUS_PENDING;
-        }
-        *copy = *context;
-        stack_of(irp)->context = copy;
+    switch (r) {
+    case FR_OK: return STATUS_SUCCESS;
+    case FR_DISK_ERR: return v->disk->trouble;
+    case FR_NO_FILE: return STATUS_OBJECT_NAME_NOT_FOUND;
+    case FR_NO_PATH: return STATUS_OBJECT_PATH_NOT_FOUND;
+    case FR_INVALID_NAME: return STATUS_OBJECT_NAME_INVALID;
+    case FR_DENIED: return STATUS_ACCESS_DENIED;
+    case FR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
+    case FR_NOT_ENOUGH_CORE: return STATUS_INSUFFICIENT_RESOURCES;
+    default: return STATUS_FILE_CORRUPT_ERROR;
     }
-    queue(&requests, &irp->Tail.Overlay.ListEntry);
-    return STATUS_PENDING;
 }
 
 // --- volumes --------------------------------------------------------------------
 
-static void note_volume(const Volume *v)
+static void unmount(void *own)
 {
-    char name[] = "a disk";
-    for (u32 i = 0; i < 40; i++)
-        if (((PDEVICE_OBJECT *)build->disk_partitions)[i] == v->target && i % 20 >= 6 && i % 20 <= 14)
-            name[0] = (char)('F' + i % 20 - 6), name[1] = ':', name[2] = 0;
-    note("%s %s, %u MB, clusters of %u KB", name,
-         v->fs.fs_type == FS_EXFAT ? "exFAT" : v->fs.fs_type == FS_FAT32 ? "FAT32" : "FAT",
-         (ULONG)(((u64)(v->fs.n_fatent - 2) * v->fs.csize) >> 11), (ULONG)v->fs.csize / 2);
+    Volume *v = own;
+    f_mount(NULL, v->root, 0);
+    volumes[v->root[0] - '0'] = NULL;
+    ExFreePool(v);
 }
 
-static NTSTATUS mount_volume(PDEVICE_OBJECT disk)
+static NTSTATUS mount(FSD_DISK *disk, FSD_VOLUME *volume)
 {
-    u32 number = 0, partition[8];
+    u32 number = 0;
     while (number < FF_VOLUMES && volumes[number]) number++;
-    if (number == FF_VOLUMES || !disk_start()) return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS status = IoSynchronousDeviceIoControlRequest(IOCTL_PARTITION, disk, NULL, 0, partition, sizeof partition, NULL, FALSE);
-    if (!NT_SUCCESS(status)) return status;
-    PDEVICE_OBJECT device;
-    status = IoCreateDevice(&driver, sizeof(Volume), NULL, FILE_SYSTEM_DEVICE, FALSE, &device);
-    if (!NT_SUCCESS(status)) return status;
-    Volume *v = device->DeviceExtension;
-    v->target = disk;
-    v->device = device;
-    v->sectors = ((u64)partition[3] << 32 | partition[2]) / SECTOR;
+    Volume *v = number < FF_VOLUMES ? fsd_allocate(sizeof *v) : NULL;
+    if (!v) return STATUS_INSUFFICIENT_RESOURCES;
+    v->disk = disk;
     v->root[0] = (char)('0' + number), v->root[1] = ':';
-    v->whole.kind = THE_VOLUME;
-    v->whole.path = v->root;
-    v->trouble = STATUS_UNRECOGNIZED_VOLUME;
     volumes[number] = v;
-    if (f_mount(&v->fs, v->root, 1) != FR_OK) {
-        status = v->trouble;
-        f_mount(NULL, v->root, 0);
-        disk_forget(v);
-        volumes[number] = NULL;
-        IoDeleteDevice(device);
+    FATFS *fs = &v->fs;
+    FRESULT r = f_mount(fs, v->root, 1);
+    NTSTATUS status = r == FR_DISK_ERR ? disk->trouble : STATUS_UNRECOGNIZED_VOLUME;
+    if (r == FR_OK && (fs->fs_type == FS_EXFAT ? exfat : fat)) {
+        // The serial number is in the first sector, where depends on the kind
+        u8 *sector = ExAllocatePool(SECTOR);
+        u32 at = fs->fs_type == FS_EXFAT ? 100 : fs->fs_type == FS_FAT32 ? 67 : 39;
+        status = !sector ? STATUS_INSUFFICIENT_RESOURCES : disk->read(disk, sector, fs->volbase, 1) ? STATUS_SUCCESS : disk->trouble;
+        if (NT_SUCCESS(status)) volume->serial = sector[at] | sector[at + 1] << 8 | sector[at + 2] << 16 | (u32)sector[at + 3] << 24;
+        if (sector) ExFreePool(sector);
+    }
+    if (!NT_SUCCESS(status)) {
+        unmount(v);
         return status;
     }
-    device->SectorSize = SECTOR;
-    if (device->AlignmentRequirement < disk->AlignmentRequirement) device->AlignmentRequirement = disk->AlignmentRequirement;
-    device->Flags = (device->Flags | DIRECT_IO) & ~0x10u;  // DO_DEVICE_INITIALIZING
-    ObfReferenceObject(disk);
-    disk->MountedOrSelfDevice = device;  // from here on it is found
-    note_volume(v);
+    volume->own = v;
+    volume->root = v->root;
+    volume->kind = fs->fs_type == FS_EXFAT ? "exFAT" : fs->fs_type == FS_FAT32 ? "FAT32" : "FAT";
+    volume->clusters = fs->n_fatent - 2;
+    volume->cluster_sectors = fs->csize;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS dismount_volume(PDEVICE_OBJECT device)
+static NTSTATUS space(void *own, u64 *clusters)
 {
-    Volume *v = device->DeviceExtension;
-    PDEVICE_OBJECT disk = v->target;
-    if (!disk) return STATUS_VOLUME_DISMOUNTED;
-    files_let_go(v);
-    f_mount(NULL, v->root, 0);
-    disk_forget(v);
-    volumes[v->root[0] - '0'] = NULL;
-    v->target = NULL;
-    disk->MountedOrSelfDevice = NULL;
-    ObfDereferenceObject(disk);
-    IoDeleteDevice(device);  // goes when the last file on it is closed
-    return STATUS_SUCCESS;
+    Volume *v = own;
+    FATFS *fs;
+    DWORD left = 0;
+    FRESULT r = f_getfree(v->root, &left, &fs);
+    *clusters = left;
+    return status_of(v, r);
 }
 
-// In place of the kernel's call of its FATX, in the thread that opens something on the disk.
-static NTSTATUS NTAPI mount(PDEVICE_OBJECT disk)
+// --- names, times, attributes ---------------------------------------------------
+
+static LARGE_INTEGER time_of(WORD date, WORD time)
 {
-    KeEnterCriticalRegion();  // so that a pause of the title waits for the end, as FATX's own mount
-    NTSTATUS status = fatx_mount(disk);
-    if (status == STATUS_UNRECOGNIZED_VOLUME) {
-        Job job = { .what = MOUNT, .device = disk };
-        run(&job, NULL);
-        status = job.result;
+    LARGE_INTEGER t = { .QuadPart = 0 };
+    TIME_FIELDS fields = { .Year = (SHORT)(1980 + (date >> 9)), .Month = date >> 5 & 15, .Day = date & 31,
+                           .Hour = time >> 11, .Minute = time >> 5 & 63, .Second = (time & 31) * 2 };
+    if (!date || !RtlTimeFieldsToTime(&fields, &t)) t.QuadPart = 0;
+    return t;
+}
+
+static bool dos_time(LARGE_INTEGER t, WORD *date, WORD *time)
+{
+    TIME_FIELDS f;
+    if (!t.QuadPart || t.QuadPart == -1) return false;  // to be left as it is
+    RtlTimeToTimeFields(&t, &f);
+    if (f.Year < 1980 || f.Year > 2107) return false;
+    *date = (WORD)((f.Year - 1980) << 9 | f.Month << 5 | f.Day);
+    *time = (WORD)(f.Hour << 11 | f.Minute << 5 | f.Second / 2);
+    return true;
+}
+
+static void tell(FSD_INFO *out)
+{
+    *out = (FSD_INFO){ info.fattrib, info.fsize, time_of(info.crdate, info.crtime), time_of(info.fdate, info.ftime), info.fname };
+}
+
+static NTSTATUS look(void *own, const char *path, FSD_INFO *out)
+{
+    FRESULT r = f_stat(path, &info);
+    if (r == FR_OK) tell(out);
+    return status_of(own, r);
+}
+
+static NTSTATUS place(void *own, const char *path, FSD_PLACE *out)
+{
+    DIR dir;
+    FRESULT r = f_opendir(&dir, path);
+    *out = (FSD_PLACE){ dir.obj.sclust, 0 };
+    return status_of(own, r);
+}
+
+static NTSTATUS change(void *own, const char *path, const FSD_INFO *to)
+{
+    FRESULT r = f_stat(path, &info);
+    if (r != FR_OK) return status_of(own, r);
+    bool changed = dos_time(to->written, &info.fdate, &info.ftime);
+    changed |= dos_time(to->created, &info.crdate, &info.crtime);
+    if (changed) r = f_utime(path, &info);
+    if (r == FR_OK && to->attributes) r = f_chmod(path, to->attributes & SETTABLE, SETTABLE);
+    return status_of(own, r);
+}
+
+static NTSTATUS make_folder(void *own, const char *path) { return status_of(own, f_mkdir(path)); }
+static NTSTATUS delete(void *own, const char *path)
+{
+    /* f_unlink() looks itself whether a folder is empty, but of an exFAT folder
+     * in several pieces perhaps only at the first (it leaves n_frag unset). */
+    static DIR dir;
+    FRESULT r = f_opendir(&dir, path);
+    if (r == FR_OK) {
+        r = f_readdir(&dir, &info);
+        if (r != FR_OK) return status_of(own, r);
+        if (info.fname[0]) return STATUS_DIRECTORY_NOT_EMPTY;
     }
-    KeLeaveCriticalRegion();
-    return status;
+    return status_of(own, f_unlink(path));
+}
+static NTSTATUS rename(void *own, const char *from, const char *to) { return status_of(own, f_rename(from, to)); }
+
+// --- files ----------------------------------------------------------------------
+
+static void drop_map(File *file)
+{
+    file->f.cltbl = NULL;
+    if (file->map) ExFreePool(file->map);
+    file->map = NULL;
 }
 
-static NTSTATUS NTAPI dismount(PDEVICE_OBJECT device)
+static NTSTATUS open(void *own, const char *path, unsigned long how, void **out, FSD_PLACE *place)
 {
-    Job job = { .what = DISMOUNT, .device = device };
-    run(&job, NULL);
-    return job.result;
+    Volume *v = own;
+    File *file = fsd_allocate(sizeof *file);
+    if (!file) return STATUS_INSUFFICIENT_RESOURCES;
+    FIL *f = &file->f;
+    FRESULT r = f_open(f, path, FA_READ | (how & FSD_WRITE ? FA_WRITE : 0) | (how & FSD_NEW ? FA_CREATE_NEW : 0));
+    if (r != FR_OK) {
+        ExFreePool(file);
+        return how & FSD_NEW && r == FR_DENIED ? STATUS_DISK_FULL : status_of(v, r);  // no room for the name
+    }
+    // Where its directory entry is
+    if (v->fs.fs_type == FS_EXFAT) *place = (FSD_PLACE){ f->obj.c_scl, f->obj.c_ofs };
+    else *place = (FSD_PLACE){ f->dir_sect, (u32)(f->dir_ptr - v->fs.win) };
+    *out = file;
+    return STATUS_SUCCESS;
 }
 
-static VOID NTAPI worker_thread(PVOID context)
+static void close(void *own)
 {
-    (void)context;
-    worker = KeGetCurrentThread();
-    // Above the title's threads, as a disk's completions are: whoever waits for it may be urgent.
-    KeSetPriorityThread(worker, LOW_REALTIME_PRIORITY);
-    for (;;) {
-        KeWaitForSingleObject(&wake, Executive, KernelMode, FALSE, NULL);
-        for (LIST_ENTRY *entry;;) {
-            if ((entry = next(&jobs))) {
-                Job *job = CONTAINING_RECORD(entry, Job, entry);
-                if (job->what == MOUNT) job->result = mount_volume(job->device);
-                else if (job->what == DISMOUNT) job->result = dismount_volume(job->device);
-                else if (job->what == REQUEST) serve(job->irp);
-                else for (u32 i = 0; i < FF_VOLUMES; i++) if (volumes[i]) files_flush(volumes[i]);
-                KeSetEvent(&job->done, 1, FALSE);
-            } else if ((entry = next(&requests))) {
-                PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
-                DiscContext *copy = disc_context(irp);
-                serve(irp);
-                if (copy) ExFreePool(copy);
-            } else {
-                break;
-            }
+    File *file = own;
+    drop_map(file);
+    f_close(&file->f);
+    ExFreePool(file);
+}
+
+static u64 size(void *file) { return f_size(&((File *)file)->f); }
+static NTSTATUS sync(void *file) { return status_of(volume_of(file), f_sync(&((File *)file)->f)); }
+
+/* FatFs follows a file's chain of clusters in the file table to get to a place,
+ * from the beginning if that lies behind it: slow in a big file on FAT32. With
+ * a map (a list of the file's pieces) it is at once. */
+static void make_map(File *file)
+{
+    file->no_map = true;  // unless it works out
+    for (u32 entries = MAP_FIRST; entries <= MAP_MOST;) {
+        DWORD *map = ExAllocatePool(entries * sizeof *map);
+        if (!map) return;
+        map[0] = entries;
+        file->f.cltbl = map;
+        FRESULT r = f_lseek(&file->f, CREATE_LINKMAP);
+        if (r == FR_OK) {
+            file->map = map;
+            file->no_map = false;
+            return;
         }
+        file->f.cltbl = NULL;
+        entries = map[0] > entries ? map[0] : MAP_MOST + 1;  // what it needs
+        ExFreePool(map);
+        if (r != FR_NOT_ENOUGH_CORE) return;
     }
 }
 
-/* Before every reboot, a crash's too. The kernel's code survives a quick
- * reboot and this plugin does not: the call goes back to FATX. What programs
- * left open is brought to the disk, unless this is a crash. */
-static VOID NTAPI on_shutdown(PHAL_SHUTDOWN_REGISTRATION registration)
+static FRESULT seek(File *file, u64 offset)
 {
-    (void)registration;
-    patch_branch((void *)build->mount_call, (void *)build->fatx_mount);
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeGetCurrentThread() == worker) return;
-    static Job job = { .what = FLUSH };
-    LARGE_INTEGER most = { .QuadPart = -SHUTDOWN_WAIT_MS * 10000ll };
-    run(&job, &most);
+    u64 at = f_tell(&file->f);
+    if (at == offset) return FR_OK;
+    if (!file->map && !file->no_map && (offset > at ? offset - at : offset) > FAR_AWAY) make_map(file);
+    return f_lseek(&file->f, offset);
 }
 
-NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *info)
+static void will_grow(File *file)
 {
-    if (info->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
-    note_open(info, false);
-    build = cerbios_build();
-    const u8 *site = build ? (const u8 *)build->mount_call : NULL;
-    if (!site || *site != 0xE8) {
-        note("unknown Cerbios build");
-        return STATUS_UNSUCCESSFUL;
+    drop_map(file);
+    file->no_map = true;
+}
+
+// To a place the file may have to grow to; if there is no room for that, it stays as it was.
+static NTSTATUS reach(File *file, u64 offset)
+{
+    FIL *f = &file->f;
+    u64 old = f_size(f);
+    if (offset > old) {  // FatFs would take all there is before it finds out, which takes a stick minutes
+        const FATFS *fs = f->obj.fs;
+        u64 more = (offset - old) / ((u32)fs->csize * SECTOR);
+        bool known = fs->free_clst <= fs->n_fatent - 2;
+        if (more > (known ? fs->free_clst : fs->n_fatent) || (fs->fs_type != FS_EXFAT && offset >> 32)) return STATUS_DISK_FULL;
     }
-    patch_branch = info->patch_branch;
-    fatx_mount = (NTSTATUS(NTAPI *)(PDEVICE_OBJECT))build->fatx_mount;
-    for (int i = 0; i < MAJOR_COUNT; i++) driver.MajorFunction[i] = dispatch;
-    driver.DriverDismountVolume = dismount;
-    InitializeListHead(&requests);
-    InitializeListHead(&jobs);
-    KeInitializeEvent(&wake, SynchronizationEvent, FALSE);
-    HANDLE thread;
-    if (!NT_SUCCESS(PsCreateSystemThread(&thread, NULL, worker_thread, NULL, FALSE))) {
-        note("no memory");
-        return STATUS_UNSUCCESSFUL;
-    }
-    NtClose(thread);
-    patch_branch((void *)site, (void *)mount);
-    shutdown.NotificationRoutine = on_shutdown;
-    shutdown.Priority = 1;  // while the stick's bus still runs: usbpad's is 0
-    HalRegisterShutdownNotification(&shutdown, TRUE);
+    FRESULT r = seek(file, offset);
+    if (r != FR_OK || f_tell(f) == offset) return status_of(volume_of(file), r);
+    if (f_lseek(f, old) == FR_OK) f_truncate(f);
+    return STATUS_DISK_FULL;
+}
+
+static NTSTATUS read(void *own, u64 offset, void *buffer, unsigned long length, unsigned long *moved)
+{
+    File *file = own;
+    UINT n = 0;
+    FRESULT r = seek(file, offset);
+    disk_gather(volume_of(file));
+    if (r == FR_OK) r = f_read(&file->f, buffer, length, &n);
+    if (!disk_settle() && r == FR_OK) r = FR_DISK_ERR;
+    *moved = n;
+    return status_of(volume_of(file), r);
+}
+
+static NTSTATUS write(void *own, u64 offset, const void *buffer, unsigned long length)
+{
+    File *file = own;
+    u64 old = f_size(&file->f);
+    UINT n = 0;
+    if (offset + length > old) will_grow(file);
+    NTSTATUS status = reach(file, offset);
+    if (!NT_SUCCESS(status)) return status;
+    disk_gather(volume_of(file));
+    FRESULT r = f_write(&file->f, buffer, length, &n);
+    if (!disk_settle() && r == FR_OK) r = FR_DISK_ERR;
+    if (r != FR_OK || n == length) return status_of(volume_of(file), r);
+    if (f_lseek(&file->f, old) == FR_OK) f_truncate(&file->f);  // no room for all of it: as it was
+    return STATUS_DISK_FULL;
+}
+
+static NTSTATUS resize(void *own, u64 to)
+{
+    File *file = own;
+    u64 old = f_size(&file->f);
+    will_grow(file);  // or shrink: the map would be wrong too
+    NTSTATUS status = reach(file, to);
+    return NT_SUCCESS(status) && to < old ? status_of(volume_of(file), f_truncate(&file->f)) : status;
+}
+
+// --- folders --------------------------------------------------------------------
+
+static NTSTATUS list_open(void *own, const char *path, void **list)
+{
+    DIR *dir = fsd_allocate(sizeof *dir);
+    if (!dir) return STATUS_INSUFFICIENT_RESOURCES;
+    FRESULT r = f_opendir(dir, path);
+    if (r == FR_OK) *list = dir;
+    else ExFreePool(dir);
+    return status_of(own, r);
+}
+
+static NTSTATUS list_next(void *list, FSD_INFO *out)
+{
+    FRESULT r = f_readdir(list, &info);
+    if (r != FR_OK) return status_of((Volume *)((DIR *)list)->obj.fs, r);
+    if (!info.fname[0]) return STATUS_NO_MORE_FILES;
+    tell(out);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS list_restart(void *list) { return status_of((Volume *)((DIR *)list)->obj.fs, f_readdir(list, NULL)); }
+static void list_close(void *list) { ExFreePool(list); }  // FatFs has nothing to close
+
+static const FSD_SYSTEM fatfs = {
+    FSD_VERSION, mount, unmount, space, look, place, change, make_folder, delete, rename,
+    open, close, size, read, write, resize, sync, list_open, list_next, list_restart, list_close,
+};
+
+NTSTATUS NTAPI PluginEntry(const PLUGIN_INFO *plugin)
+{
+    if (plugin->abi_version != PLUGIN_ABI_VERSION) return STATUS_UNSUCCESSFUL;
+    char *ini = ini_load();
+    fat = ini_bool(ini, "FATFSD_FAT", true);
+    exfat = ini_bool(ini, "FATFSD_EXFAT", true);
+    ini_free(ini);
+    return fsd_offer(&fatfs);
 }

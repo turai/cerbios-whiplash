@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true # voicepad's opus, fatfsd's FatFs
+          submodules: true # voicepad's opus, fatfsd's FatFs, ntfsd's ntfs-3g, ext4d's lwext4
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x # RXDK's tools

@@ -1,0 +1,1 @@
+--target=i386-w64-mingw32 -mlong-double-64 -Os -Iext4d/config -Iext4d/lwext4/include

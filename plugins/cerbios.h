@@ -49,7 +49,7 @@ typedef struct CERBIOS_BUILD {
     unsigned long text_gap;           /* 16 unused bytes after the kernel's .text, taken by the loader for the above */
     unsigned long disk_partitions;    /* kernel: \Device\Harddisk0\PartitionN is a table: 20 device pointers (0: the whole
                                          disk), NULL until the partition is first opened; then 20 for Harddisk1 (usbdrive) */
-    unsigned long mount_call;         /* kernel, IopMountVolume: "call fatx_mount", for every device that is no disc (fatfsd) */
+    unsigned long mount_call;         /* kernel, IopMountVolume: "call fatx_mount", for every device that is no disc (fsd) */
     unsigned long fatx_mount;         /* kernel: NTSTATUS __stdcall FatxMountVolume(PDEVICE_OBJECT) */
 } CERBIOS_BUILD;
 

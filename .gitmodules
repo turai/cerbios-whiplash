@@ -4,3 +4,9 @@
 [submodule "plugins/fatfsd/fatfs"]
 	path = plugins/fatfsd/fatfs
 	url = https://github.com/abbrev/fatfs.git
+[submodule "plugins/ntfsd/ntfs-3g"]
+	path = plugins/ntfsd/ntfs-3g
+	url = https://github.com/tuxera/ntfs-3g
+[submodule "plugins/ext4d/lwext4"]
+	path = plugins/ext4d/lwext4
+	url = https://github.com/antimatter-studios/lwext4

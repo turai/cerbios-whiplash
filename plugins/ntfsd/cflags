@@ -1,0 +1,1 @@
+--target=i386-w64-mingw32 -mlong-double-64 -Os -include ntfsd/config/config.h -Intfsd/config -Intfsd/ntfs-3g/include/ntfs-3g
