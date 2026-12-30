@@ -54,7 +54,8 @@ const USBPAD_ADDON *pad_addon(void);  // the add-on (api.h: padmacro), or NULL
 // vohci.c
 int __cdecl vohci_fault(MmioFrame *f);
 void vohci_run(void);              // the 1 ms frames that are due, from the timer DPC
-void vohci_ports_changed(void);    // a pad came or went
+void vohci_ports_changed(void);    // a pad came or went, or the title is not muted any more
+extern volatile bool muted;        // usbpad.c: the overlay has paused the title
 void vohci_fast_poll(void);         // USBPAD_POLL1MS: endpoints at 1 ms (call before titles enumerate)
 /* Communicators (voicepad): plugs or pulls one in player's controller's top
  * slot (passive); and whether one is in. */

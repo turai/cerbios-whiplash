@@ -16,7 +16,7 @@ Pad pads[PLAYERS];
 _Static_assert(sizeof(Pad) == sizeof(USBPAD_PAD), "Pad is USBPAD_PAD");
 
 static volatile u8 held;      // digital buttons added to every report
-static volatile bool muted;   // the title sees idle pads
+volatile bool muted;          // the title sees idle pads, and none come or go (vohci_ports_changed)
 static volatile u32 changes;  // bumped by hold/mute, part of the serial
 
 // The add-on (api.h version 5: padmacro) and the reports as it left them.
@@ -105,6 +105,7 @@ static void mute(bool on)
         if (!pulses[p].steps && (w[2] | w[3] | w[4] | w[5])) set_rumble(p, on ? still : w);
     }
     mmio_interrupts_restore(saved);
+    if (!on) vohci_ports_changed();
 }
 
 static void pulse(int player, int count)

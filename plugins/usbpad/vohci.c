@@ -480,7 +480,7 @@ static int function_transfer(int player, int which, u32 endpoint, u32 pid, const
 static int function_at(u32 address, int *which)
 {
     for (int p = 0; p < PLAYERS; p++) {
-        if (!(ports[p] & PORT_PES) || !pads[p].present) continue;
+        if (!(ports[p] & PORT_PES)) continue;
         Duke *duke = &dukes[p];
         if (duke->hub.address == address) {
             *which = F_HUB;
@@ -705,8 +705,14 @@ void vohci_fast_poll(void)
     pad_config[31] = 1;
 }
 
+/* Not while the overlay has the title paused: it would find out about a pad that
+ * went and one that came into the same port in one go afterwards, and some games
+ * then keep the old one's handle and never read a pad again (Batman Begins,
+ * 2026-12-30). As it is, the title's gamepad stays in, idle, and has the new
+ * pad's buttons when the overlay closes; if there is none, it goes then. */
 void vohci_ports_changed(void)
 {
+    if (muted) return;
     u32 saved = mmio_interrupts_off();
     for (int p = 0; p < PLAYERS; p++) {
         bool present = pads[p].present;
