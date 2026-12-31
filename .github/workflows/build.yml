@@ -1,6 +1,6 @@
 # Builds everything a user needs: the plugins, the loader (module.sys) and
 # netbrowse.xbe, Modxo for the Pico W with Bluetooth pads, and for each platform
-# the packer, xvblade and xvbx.
+# the packer, xvblade, xvbx and dualpart.
 # Each run keeps the zips as artifacts; a pushed tag v* also makes a release.
 # No Cerbios image is used or included (docs/install.md: users patch their own).
 name: build
@@ -98,7 +98,7 @@ jobs:
           retention-days: 1
 
   xvblade:
-    name: xvblade (${{ matrix.os }})
+    name: xvblade, dualpart (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -115,7 +115,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: apps/xvblade
+        working-directory: apps
     env:
       TARGETS: ${{ matrix.targets }}
       # static binaries: any Linux (musl), no Visual C++ runtime to install on Windows
@@ -133,14 +133,18 @@ jobs:
       - name: Test
         run: |
           first=${TARGETS%% *}
-          cargo test --release --locked --target "${first%%=*}"
+          for a in xvblade dualpart; do
+            (cd $a && cargo test --release --locked --target "${first%%=*}")
+          done
       - name: Build
         run: |
           for t in $TARGETS; do
-            cargo build --release --locked --target "${t%%=*}"
+            for a in xvblade dualpart; do
+              (cd $a && cargo build --release --locked --target "${t%%=*}")
+            done
             mkdir -p "dist/${t##*=}"
-            for b in xvblade xvbx; do
-              f=target/${t%%=*}/release/$b
+            for b in xvblade/xvblade xvblade/xvbx dualpart/dualpart; do
+              f=${b%/*}/target/${t%%=*}/release/${b#*/}
               if [ -f "$f.exe" ]; then f=$f.exe; fi
               cp "$f" "dist/${t##*=}/"
             done
@@ -148,7 +152,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: part-xvblade-${{ matrix.os }}
-          path: apps/xvblade/dist
+          path: apps/dist
           if-no-files-found: error
           retention-days: 1
 

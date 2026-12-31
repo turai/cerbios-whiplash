@@ -41,7 +41,7 @@ plugins you want to the Xbox. No Cerbios image is included here.
    by Apple):
 
    ```
-   xattr -d com.apple.quarantine packer xvblade xvbx
+   xattr -d com.apple.quarantine packer xvblade xvbx dualpart
    ```
 
 5. Run the commands for your system.
@@ -90,6 +90,7 @@ starting.
 |---|---|
 | Games from a PC or NAS over the network | `netcore.dll`, `netiso.dll` |
 | Games and files from a USB stick (in testing) | `usbpad.dll`, `usbdrive.dll`, `fsd.dll`, `fatfsd.dll` (FAT32, exFAT), `ntfsd.dll` (NTFS) or `ext4d.dll` (ext4) |
+| F: and G: of the Xbox's own disk readable on a PC (in testing) | `fsd.dll`, `fatfsd.dll` (exFAT) or `ntfsd.dll` (NTFS), and [`dualpart`](https://github.com/turai/cerbios-whiplash/tree/main/apps/dualpart) on the PC |
 | USB controllers, and Bluetooth ones (see below) | `usbpad.dll` |
 | Headsets on those controllers (in testing) | `usbpad.dll`, `voicepad.dll` |
 | Autofire and macros (in testing) | `usbpad.dll`, `padmacro.dll`, and the menu's two files |

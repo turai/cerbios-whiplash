@@ -30,7 +30,8 @@ A plugin loader and plugins for the Cerbios BIOS on the original Xbox.
   Changing a plugin means copying a file, not reflashing.
 - **Plugins** (`plugins/`): see [below](#plugins).
 - **Apps** (`apps/`): netiso's companions (xvblade, netbrowse, the UIX Lite
-  Launcher patch), netstats' listener and XDI's viewer.
+  Launcher patch), netstats' listener, XDI's viewer, and
+  [dualpart](apps/dualpart), which makes the Xbox disk's F: and G: visible to a PC.
 - **Packer** (`packer/`): unpacks and repacks retail and Cerbios BIOS images,
   with its own LZX encoder. `cerbios-pack` adds the loader.
 
@@ -181,7 +182,9 @@ need, and they take no memory.
   already have them. ext4 is about as fast as exFAT; many small files take about
   twice as long to copy to NTFS.
 - It works for the hard disk's F: and G: too, if they are formatted that way
-  (tested in xemu only). There is no tool here that does the formatting.
+  (exFAT on F: works on a 1.4; NTFS and G: were tested in xemu only).
+  [`dualpart`](apps/dualpart) makes them visible to a PC, which
+  can then format them and copy games onto them.
 - Names may be longer than FATX's 42 characters.
 - FATX drives stay with Cerbios' own code.
 - `FATFSD_FAT = False` and `FATFSD_EXFAT = False` in `plugins.ini` turn off one of
@@ -736,8 +739,8 @@ push to main. Its zips are on the run's page.
 <summary>What the action builds</summary>
 
 - The plugins, the loader, netbrowse and the Pico W Modxo.
-- The packer, xvblade and xvbx, for Linux and Windows (x64, arm64) and macOS
-  (arm64).
+- The packer, xvblade, xvbx and dualpart, for Linux and Windows (x64, arm64) and
+  macOS (arm64).
 - Pushing a tag `v*` makes a release of the zips.
 - It takes RXDK's latest version, as upstream keeps no older ones.
   `BUILD-INFO.txt` in the zips names it.
@@ -782,6 +785,7 @@ skips all plugins. See [docs/plugins.md](docs/plugins.md).
 - `plugins/netcore/test/ip_test.c`: unit test of netcore's IP code.
 - `plugins/xdi/test/`: `encode_test.c` (the picture's compression, with lost
   packets), `sound_test.c`, and `fake_console.c`, a console for the viewer.
+- `cargo test` in `apps/xvblade` and `apps/dualpart`.
 - `make -C packer test`: LZX round trip against stock kernels in `res/` (not
   included).
 
