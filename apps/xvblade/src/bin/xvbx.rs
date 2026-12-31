@@ -1345,11 +1345,11 @@ mod tests {
 
     #[test]
     fn output_names_for_fatx() {
-        let out = |p: &str| fatx_output(Path::new(p)).map(|p| p.to_string_lossy().to_string());
-        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).iso").unwrap(), "no/Broken Sword - The Sleeping Dragon.iso");
-        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).cci").unwrap(), "no/Broken Sword - The Sleeping Dragon.cci");
-        assert_eq!(out("no/Halo (USA).rebuilt.iso").unwrap(), "no/Halo (USA).rebuilt.iso");
-        assert_eq!(out("no/Panzer Dragoon Orta (USA) (En,Ja).rebuilt.iso").unwrap(), "no/Panzer Dragoon Orta (USA).rebuilt.iso");
+        let out = |p: &str| fatx_output(Path::new(p));
+        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).iso").unwrap(), Path::new("no/Broken Sword - The Sleeping Dragon.iso"));
+        assert_eq!(out("no/Broken Sword - The Sleeping Dragon (USA).cci").unwrap(), Path::new("no/Broken Sword - The Sleeping Dragon.cci"));
+        assert_eq!(out("no/Halo (USA).rebuilt.iso").unwrap(), Path::new("no/Halo (USA).rebuilt.iso"));
+        assert_eq!(out("no/Panzer Dragoon Orta (USA) (En,Ja).rebuilt.iso").unwrap(), Path::new("no/Panzer Dragoon Orta (USA).rebuilt.iso"));
         assert!(out("no/???.iso").is_err());
     }
 
