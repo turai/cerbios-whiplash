@@ -58,12 +58,42 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 #[cfg(target_os = "linux")]
 extern "C" {
     fn copy_file_range(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+    fn fstatfs(fd: i32, buf: *mut i64) -> i32;
 }
 #[cfg(target_os = "linux")]
 static NO_CFR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; BUF]);
+}
+
+/// Creates a file that `size` bytes will be written to, about in order.
+/// Setting its length first costs nothing where files can have holes. FAT has
+/// none, and Linux would fill the whole file with zeros: there the space is only
+/// reserved, and the file grows as it is written.
+fn create_sized(path: &Path, size: u64) -> io::Result<()> {
+    let file = File::create(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+        const FALLOC_FL_KEEP_SIZE: i32 = 1;
+        let mut fs = [0i64; 64]; // struct statfs (120 bytes), its type first
+        if unsafe { fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } == 0 && fs[0] == MSDOS_SUPER_MAGIC {
+            if size > u32::MAX as u64 {
+                return Err(io::Error::other("FAT holds no file of 4 GiB or more; split it with -s"));
+            }
+            if size > 0 && unsafe { fallocate(file.as_raw_fd(), FALLOC_FL_KEEP_SIZE, 0, size as i64) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::StorageFull {
+                    return Err(e);
+                } // otherwise it goes without
+            }
+            return Ok(());
+        }
+    }
+    file.set_len(size)
 }
 
 /// Copies len bytes between plain files, in the kernel when it can (Linux).
@@ -463,8 +493,7 @@ fn extract(img: &Image, tree: &[Node], out: &Path, threads: usize) -> Result<(),
             match &n.kind {
                 Kind::Dir(c) => walk(c, &p, files, jobs)?,
                 Kind::File { size, src } => {
-                    let f = File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                    f.set_len(*size).map_err(|e| format!("{}: {e}", p.display()))?;
+                    create_sized(&p, *size).map_err(|e| format!("{}: {e}", p.display()))?;
                     pieces(src, *size, files.len(), 0, jobs);
                     files.push(p);
                 }
@@ -688,7 +717,7 @@ fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize
     let open = |k: usize| OpenOptions::new().write(true).open(&tmps[k]);
     let r = (|| -> Result<(), String> {
         for (tmp, size) in tmps.iter().zip(&sizes) {
-            File::create(tmp).and_then(|f| f.set_len(*size)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            create_sized(tmp, *size).map_err(|e| format!("{}: {e}", tmp.display()))?;
         }
         for (sector, t) in &l.tables {
             for (k, at, from, len) in cut(sector * SECTOR, t.len() as u64, part_size) {
@@ -706,6 +735,10 @@ fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize
             }
         }
         run_jobs(&jobs, img, &open, threads)?;
+        for (k, size) in sizes.iter().enumerate() {
+            // up to the end of the image, if no file is there
+            open(k).and_then(|f| f.set_len(*size)).map_err(|e| format!("{}: {e}", tmps[k].display()))?;
+        }
         for (tmp, name) in tmps.iter().zip(&names) {
             fs::rename(tmp, name).map_err(|e| format!("{}: {e}", name.display()))?;
         }
