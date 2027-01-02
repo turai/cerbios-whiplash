@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)] // xvbx's
 pub const PART_SIZE: u64 = 0xFF00_0000;
 
+/// Where the game data may start: XISO/CCI, then a redump image's game
+/// partition: XGD1 (Xbox), XGD2 and XGD3 (Xbox 360).
+pub const GAME_DATA: [u64; 4] = [0, 0x1830_0000, 0x0FD9_0000, 0x0208_0000];
+
 /// An image's files in order, with their sizes.
 pub struct Parts(Vec<(File, u64)>);
 
@@ -61,7 +65,7 @@ impl Parts {
 pub fn continues<'a>(mut later: impl Iterator<Item = &'a Path>) -> bool {
     !later.any(|path| {
         File::open(path).is_ok_and(|file| {
-            [0, 0x1830_0000].iter().any(|base| {
+            GAME_DATA.iter().any(|base| {
                 let mut magic = [0u8; 20];
                 file.read_exact_at(&mut magic, base + 0x10000).is_ok() && &magic == b"MICROSOFT*XBOX*MEDIA"
             })

@@ -9,7 +9,8 @@
 //!   xvbx i [-l] <image>            title and sizes (-l: every file)
 //!   xvbx h <image>                 SHA-256
 //!
-//! <image> is an XISO, a redump image (game partition) or a CCI; name.1.iso or
+//! <image> is an XISO, a redump image (game partition; also of an Xbox 360
+//! disc, XGD2 or XGD3) or a CCI; name.1.iso or
 //! name.1.cci opens a split set. [out] ending in .cci is written as CCI (LZ4,
 //! every sector checked), anything else as XISO; -s splits either for FATX. A
 //! rebuild keeps only the files: padding, video partition and unused sectors
@@ -40,11 +41,10 @@ use std::process::exit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use parts::{Parts, PART_SIZE};
+use parts::{Parts, GAME_DATA, PART_SIZE};
 use sys::FileAt;
 
 const SECTOR: u64 = 2048;
-const REDUMP_GAME_PARTITION: u64 = 0x18300000;
 const VOLUME_SECTOR: u64 = 32;
 const MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 const PIECE: u64 = 8 << 20; // work item
@@ -120,6 +120,16 @@ fn image_files(path: &Path, ext: &str) -> Vec<PathBuf> {
     files
 }
 
+/// The game partition's length in a 360 redump image, by where it starts. The
+/// rest of the video partition follows it. None: up to the image's end.
+fn partition_360(base: u64) -> Option<u64> {
+    match base {
+        0x0FD9_0000 => Some(0x1_B388_0000), // XGD2
+        0x0208_0000 => Some(0x2_0451_0000), // XGD3
+        _ => None,
+    }
+}
+
 fn is_cci(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cci"))
 }
@@ -145,7 +155,7 @@ impl Image {
         } else {
             Image::Iso { parts: Parts::open(&paths).map_err(err)?, base: 0 }
         };
-        for base in [0, REDUMP_GAME_PARTITION] {
+        for base in GAME_DATA {
             let mut m = [0u8; 20];
             match &mut img {
                 Image::Iso { base: b, .. } | Image::Cci { base: b, .. } => *b = base,
@@ -171,11 +181,18 @@ impl Image {
         }
     }
 
-    fn size(&self) -> u64 {
+    /// The size of the whole image, video partition included.
+    fn whole_size(&self) -> u64 {
         match self {
-            Image::Iso { parts, base } => parts.size() - base,
-            Image::Cci { cci, base } => cci.size - base,
+            Image::Iso { parts, .. } => parts.size(),
+            Image::Cci { cci, .. } => cci.size,
         }
+    }
+
+    /// The size of the game partition.
+    fn size(&self) -> u64 {
+        let rest = self.whole_size() - self.base();
+        partition_360(self.base()).map_or(rest, |n| n.min(rest))
     }
 }
 
@@ -263,6 +280,11 @@ fn read_image(img: &Image) -> Result<(Vec<Node>, Vec<(u64, u64)>), String> {
     let mut used = vec![(VOLUME_SECTOR * SECTOR, 2 * SECTOR)];
     let tree = read_dir(img, le32(&vd, 20), le32(&vd, 24), 0, &mut HashSet::new(), &mut used)?;
     Ok((tree, used))
+}
+
+/// Whether this is an Xbox 360 game: by its disc's layout, or its program.
+fn is_360(img: Option<&Image>, tree: &[Node]) -> bool {
+    img.is_some_and(|i| partition_360(i.base()).is_some()) || tree.iter().any(|n| n.name.eq_ignore_ascii_case(b"default.xex"))
 }
 
 /// A file's name as an image holds it.
@@ -644,16 +666,16 @@ fn read_layout(l: &Layout, img: Option<&Image>, first: u64, buf: &mut [u8]) -> R
     Ok(())
 }
 
-fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize) -> Result<(), String> {
+/// Writes the image; returns the number of files it took.
+fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize) -> Result<usize, String> {
     eprintln!("{} files, {} MiB", l.files.len(), l.sectors * SECTOR >> 20);
     if is_cci(out) {
         let read = |first: u64, buf: &mut [u8]| read_layout(&l, img, first, buf);
         let names = cciw::write(&read, l.sectors, out, split, threads)?;
-        note_parts(&names);
-        for name in names {
-            println!("{}  {} MiB", name.display(), fs::metadata(&name).map_or(0, |m| m.len()) >> 20);
+        for name in &names {
+            println!("{}  {} MiB", name.display(), fs::metadata(name).map_or(0, |m| m.len()) >> 20);
         }
-        return Ok(());
+        return Ok(names.len());
     }
     let total = l.sectors * SECTOR;
     let part_size = if split { PART_SIZE } else { total };
@@ -695,11 +717,10 @@ fn build(l: Layout, img: Option<&Image>, out: &Path, split: bool, threads: usize
         }
     }
     r?;
-    note_parts(&names);
     for (name, size) in names.iter().zip(&sizes) {
         println!("{}  {} MiB", name.display(), size >> 20);
     }
-    Ok(())
+    Ok(names.len())
 }
 
 /// Cuts a range of the image at the parts' ends: (part, offset in it, bytes
@@ -725,9 +746,9 @@ fn part_name(out: &Path, n: usize) -> PathBuf {
     }
 }
 
-fn note_parts(names: &[PathBuf]) {
-    if names.len() > 2 {
-        eprintln!("note: {} parts, but Cerbios mounts no more than two", names.len());
+fn note_parts(parts: usize, x360: bool) {
+    if parts > 2 && !x360 {
+        eprintln!("note: {parts} parts, but Cerbios mounts no more than two");
     }
 }
 
@@ -745,6 +766,9 @@ impl Mounter {
     /// From the game's files, for the folder `out` goes to. Refused if another
     /// default.xbe is there (a game's own, say).
     fn new(img: Option<&Image>, tree: &[Node], out: &Path) -> Result<Mounter, String> {
+        if is_360(img, tree) {
+            return Err("no mounter (-m) for an Xbox 360 game: it starts original Xbox games only".into());
+        }
         let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
         if dir.file_name().is_some_and(|n| fatx_cut(&n.to_string_lossy(), FATX_NAME) != n.to_string_lossy()) {
             eprintln!("note: FATX cannot hold the folder name {}: use a shorter one on the Xbox", dir.display());
@@ -818,7 +842,11 @@ struct Make {
 
 fn rebuild(img: &Image, out: &Path, keep: Keep, make: Make) -> Result<(), String> {
     let (tree, used) = read_image(img)?;
+    let x360 = is_360(Some(img), &tree);
     let mounter = if make.mounter { Some(Mounter::new(Some(img), &tree, out)?) } else { None };
+    if x360 && keep == Keep::Files {
+        eprintln!("note: this moves the files of an Xbox 360 game, which is not tested on a console; -t leaves them where they were");
+    }
     let l = match keep {
         Keep::Files => layout(tree)?,
         Keep::All => {
@@ -827,14 +855,15 @@ fn rebuild(img: &Image, out: &Path, keep: Keep, make: Make) -> Result<(), String
         }
         _ => scrubbed(img, used, keep == Keep::Trimmed),
     };
-    build(l, Some(img), out, make.split, make.threads)?;
+    note_parts(build(l, Some(img), out, make.split, make.threads)?, x360);
     mounter.map_or(Ok(()), |m| m.write())
 }
 
 fn create(dir: &Path, out: &Path, make: Make) -> Result<(), String> {
     let tree = scan_dir(dir)?;
+    let x360 = is_360(None, &tree);
     let mounter = if make.mounter { Some(Mounter::new(None, &tree, out)?) } else { None };
-    build(layout(tree)?, None, out, make.split, make.threads)?;
+    note_parts(build(layout(tree)?, None, out, make.split, make.threads)?, x360);
     mounter.map_or(Ok(()), |m| m.write())
 }
 
@@ -1061,6 +1090,7 @@ fn info(path: &Path, list: bool) -> Result<(), String> {
             println!("region    {}", region_name(c.region));
             println!("version   {:08X}", c.version);
         }
+        None if is_360(Some(&img), &tree) => println!("title     not read (Xbox 360 game)"),
         None => println!("title     none (no default.xbe with a certificate)"),
     }
     let parts = input_files(path);
@@ -1090,7 +1120,7 @@ fn info(path: &Path, list: bool) -> Result<(), String> {
 /// decompressed. Read on all cores, hashed in order.
 fn checksum(path: &Path, threads: usize) -> Result<(), String> {
     let img = Image::open(path)?;
-    let total = img.base() + img.size();
+    let total = img.whole_size();
     let chunks = total.div_ceil(BUF as u64);
     let read = |i: u64| -> io::Result<Vec<u8>> {
         let at = i * BUF as u64;
@@ -1219,7 +1249,7 @@ fn usage() -> ! {
          \x20      xvbx d <a> <b>                   compare the files of two images (or directories)\n\
          \x20      xvbx i [-l] <image>              title and sizes (-l: list the files)\n\
          \x20      xvbx h <image>                   SHA-256 (split: joined, CCI: decompressed)\n\
-         <image>: XISO, redump image or CCI (a split set: its name.1.iso or name.1.cci).\n\
+         <image>: XISO, redump image (Xbox or Xbox 360) or CCI (a split set: its name.1.iso or name.1.cci).\n\
          [out] ending in .cci is written as CCI, otherwise XISO (default: <name>.iso).\n\
          \x20 -s  split into parts below 4 GiB (FATX): name.1.iso, name.2.iso, ...\n\
          \x20 -a  no repacking: copy the game partition as is, every sector\n\
@@ -1351,6 +1381,42 @@ mod tests {
         assert_eq!(out("no/Halo (USA).rebuilt.iso").unwrap(), Path::new("no/Halo (USA).rebuilt.iso"));
         assert_eq!(out("no/Panzer Dragoon Orta (USA) (En,Ja).rebuilt.iso").unwrap(), Path::new("no/Panzer Dragoon Orta (USA).rebuilt.iso"));
         assert!(out("no/???.iso").is_err());
+    }
+
+    /// An XGD3 redump image (sparse) with one file: the game partition is
+    /// found, ends where the video partition goes on, and gets no mounter.
+    #[test]
+    fn a_360_image() {
+        let dir = std::env::temp_dir().join(format!("xvbx-360-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, base) = (dir.join("game.iso"), 0x0208_0000);
+        let f = File::create(&path).unwrap();
+        let mut volume = MAGIC.to_vec();
+        volume.extend(34u32.to_le_bytes());
+        volume.extend(2048u32.to_le_bytes());
+        f.write_all_at(&volume, base + VOLUME_SECTOR * SECTOR).unwrap();
+        f.write_all_at(&dir_table(&[b"default.xex"], &[(35, 4, 0x20)]), base + 34 * SECTOR).unwrap();
+        f.write_all_at(b"XEX2", base + 35 * SECTOR).unwrap();
+        for (len, size) in [(40 * SECTOR, 40 * SECTOR), (0x2_0451_0000 + 99 * SECTOR, 0x2_0451_0000)] {
+            if len > 1 << 30 && cfg!(windows) {
+                continue; // not sparse there
+            }
+            f.set_len(base + len).unwrap();
+            let img = Image::open(&path).unwrap();
+            assert_eq!((img.base(), img.size(), img.whole_size()), (base, size, base + len));
+        }
+        f.set_len(base + 40 * SECTOR).unwrap();
+        let img = Image::open(&path).unwrap();
+        let make = Make { split: true, mounter: true, threads: 1 };
+        assert!(rebuild(&img, &dir.join("out.iso"), Keep::Trimmed, make).unwrap_err().contains("360"));
+        rebuild(&img, &dir.join("out.iso"), Keep::Trimmed, Make { mounter: false, ..make }).unwrap();
+        // without the video partition it is known by its default.xex
+        let out = Image::open(&dir.join("out.iso")).unwrap();
+        assert_eq!((out.base(), out.size()), (0, 36 * SECTOR));
+        assert!(is_360(Some(&out), &read_image(&out).unwrap().0));
+        assert!(compare(&path, &dir.join("out.iso"), 1).unwrap());
+        drop((f, img, out));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

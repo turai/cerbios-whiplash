@@ -129,7 +129,8 @@ xvbx b -m -c redump/ xbox/             e.g. the same for a collection, as CCI
 
 **What goes in and out**
 
-- `<image>` is an XISO, a redump image (its game partition) or a CCI.
+- `<image>` is an XISO, a redump image (its game partition) or a CCI. Xbox 360
+  games work too, see below.
   `name.1.iso` or `name.1.cci` opens a split set, and so does `name.iso` or
   `name.cci` when only the parts exist.
 - `[out]` ending in `.cci` is written as CCI, anything else as an XISO.
@@ -163,6 +164,15 @@ files gives the same image, timestamp aside.
   in its folder. The game's `TitleImage.xbx` goes there too. It includes `-s`.
   It needs Cerbios. The files may be renamed, but keep one game to a folder.
   Source: [mounter/](mounter/).
+
+**Xbox 360 games**
+
+- `xvbx r -s -t game.iso` turns a redump image (XGD2 or XGD3) into a plain ISO
+  of its game partition, in parts up to 4080 MiB: `name.1.iso`, `name.2.iso`.
+- Use `-t`, `-z` or `-a`, which leave the files where they were. The default
+  packs them anew, and no 360 game has been tried on a console that way.
+- `-m` is refused: the mounter starts original Xbox games. Titles and regions
+  are not read, so `-g r` puts 360 games under `Unknown`.
 
 **A whole directory** (`b`)
 

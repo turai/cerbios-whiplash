@@ -15,12 +15,11 @@
 //! base address at 0x104) holds the title id (u32 at +8) and name (40 UTF-16
 //! characters at +0xC).
 
+use crate::parts::GAME_DATA;
 use std::io;
 
 const SECTOR: u64 = 2048;
 const MAGIC: &[u8] = b"MICROSOFT*XBOX*MEDIA";
-/// Where the game data may start: XISO/CCI, then redump XGD1, XGD2, XGD3.
-const GAME_DATA: [u64; 4] = [0, 0x1830_0000, 0x0FD9_0000, 0x0208_0000];
 const MAX_DIRECTORY: u32 = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 
